@@ -12,6 +12,10 @@ import java.util.*;
 
 final class CommandModel {
 
+    static final class InvalidDeclarationException extends Exception {
+        InvalidDeclarationException(String message) { super(message); }
+    }
+
     final Object cmd;
     final Map<String, FemtoCli.OptionMeta> optionsByName;
     final Map<Field, FemtoCli.OptionMeta> optionByField;
@@ -21,6 +25,8 @@ final class CommandModel {
     Set<Field> seenFields;
     /** Fields explicitly provided by the user (before default values are applied). */
     Set<Field> userProvidedFields;
+    /** Fields whose annotation defaults have already been converted and assigned. */
+    Set<Field> defaultedFields = Set.of();
     /** Set to true by FemtoCli.parseOptions() when a '--' end-of-options marker is consumed. */
     boolean endOfOptionsSeen;
 
@@ -134,16 +140,28 @@ final class CommandModel {
                                           List<IgnoreOptions> ignores,
                                           Map<String, FemtoCli.OptionMeta> optionsByName,
                                           Map<Field, FemtoCli.OptionMeta> optionByField,
-                                          List<FemtoCli.OptionMeta> options) {
+                                          List<FemtoCli.OptionMeta> options) throws InvalidDeclarationException {
+        Map<String, Field> declaredNames = new HashMap<>();
         for (Field field : declaredIn.getDeclaredFields()) {
             Option opt = field.getAnnotation(Option.class);
             if (opt == null) continue;
+            if (opt.names().length == 0) {
+                throw new InvalidDeclarationException(
+                        "@Option(names={}) must declare at least one name on field " + field);
+            }
             field.setAccessible(true);
             if (Modifier.isFinal(field.getModifiers())) {
                 throw new FieldIsFinalException("@Option field must not be final: " + field);
             }
             if (!shouldIncludeOption(ignores, field, opt)) {
                 continue;
+            }
+            for (String name : opt.names()) {
+                Field previous = declaredNames.putIfAbsent(name, field);
+                if (previous != null && previous != field) {
+                    throw new IllegalArgumentException("Duplicate option name '" + name + "' on fields '"
+                            + previous.getName() + "' and '" + field.getName() + "' in " + declaredIn.getName());
+                }
             }
             registerOptionMeta(new FemtoCli.OptionMeta(field, holder, opt), optionsByName, optionByField, options);
         }
@@ -157,14 +175,21 @@ final class CommandModel {
                                           IgnoreOptions extraIgnore,
                                           Map<String, FemtoCli.OptionMeta> optionsByName,
                                           Map<Field, FemtoCli.OptionMeta> optionByField,
-                                          List<FemtoCli.OptionMeta> options) {
+                                          List<FemtoCli.OptionMeta> options) throws InvalidDeclarationException {
+        collectOptionsFrom(holder.getClass(), holder, extraIgnore, optionsByName, optionByField, options);
+    }
+
+    private static void collectOptionsFrom(Class<?> type, Object holder,
+                                          IgnoreOptions extraIgnore,
+                                          Map<String, FemtoCli.OptionMeta> optionsByName,
+                                          Map<Field, FemtoCli.OptionMeta> optionByField,
+                                          List<FemtoCli.OptionMeta> options) throws InvalidDeclarationException {
         List<IgnoreOptions> ignores = new ArrayList<>();
-        IgnoreOptions own = holder.getClass().getAnnotation(IgnoreOptions.class);
+        IgnoreOptions own = type.getAnnotation(IgnoreOptions.class);
         if (own != null) ignores.add(own);
         if (extraIgnore != null) ignores.add(extraIgnore);
 
         // inherited first (older classes first), then declared: declared overrides inherited
-        Class<?> type = holder.getClass();
         List<Class<?>> hierarchy = new ArrayList<>();
         for (Class<?> current = type.getSuperclass(); current != null && current != Object.class; current = current.getSuperclass()) {
             hierarchy.add(current);
@@ -175,6 +200,31 @@ final class CommandModel {
         addDeclaredOptions(holder, type, ignores, optionsByName, optionByField, options);
     }
 
+
+    /** Collect option metadata without constructing a command or any of its mixins. */
+    static Set<String> visibleOptionNamesOf(Class<?> commandType) throws InvalidDeclarationException {
+        return visibleOptionNamesOf(commandType, false);
+    }
+
+    /** Like {@link #visibleOptionNamesOf(Class)}, optionally including hidden options. */
+    static Set<String> visibleOptionNamesOf(Class<?> commandType, boolean includeHidden) throws InvalidDeclarationException {
+        Map<String, FemtoCli.OptionMeta> optionsByName = new LinkedHashMap<>();
+        Map<Field, FemtoCli.OptionMeta> optionByField = new LinkedHashMap<>();
+        List<FemtoCli.OptionMeta> options = new ArrayList<>();
+        IgnoreOptions commandIgnore = commandType.getAnnotation(IgnoreOptions.class);
+        for (Field field : FemtoCli.allFields(commandType)) {
+            if (field.getAnnotation(Mixin.class) != null) {
+                collectOptionsFrom(field.getType(), null, commandIgnore,
+                        optionsByName, optionByField, options);
+            }
+        }
+        collectOptionsFrom(commandType, null, null, optionsByName, optionByField, options);
+        Set<String> names = new LinkedHashSet<>();
+        for (var entry : optionsByName.entrySet()) {
+            if (includeHidden || !entry.getValue().opt.hidden()) names.add(entry.getKey());
+        }
+        return names;
+    }
 
     static CommandModel of(Object cmd) throws Exception {
         initializeMixins(cmd);
@@ -246,7 +296,7 @@ final class CommandModel {
                 if (a.indexRange[0] < 0 || b.indexRange[0] < 0) continue;
                 // Skip if they refer to the same field (e.g. inherited)
                 if (a.field.equals(b.field)) continue;
-                if (rangesOverlap(a.indexRange, b.indexRange)) {
+                if (rangesOverlap(effectiveIndexRange(a), effectiveIndexRange(b))) {
                     String labelA = a.param.paramLabel().isEmpty() ? a.field.getName() : a.param.paramLabel();
                     String labelB = b.param.paramLabel().isEmpty() ? b.field.getName() : b.param.paramLabel();
                     throw new IllegalArgumentException(
@@ -255,6 +305,16 @@ final class CommandModel {
                 }
             }
         }
+    }
+
+    private static int[] effectiveIndexRange(FemtoCli.ParamInfo param) {
+        // A container declared at one index (for example index="0") consumes to the end.
+        // An explicit collapsed range such as "0..0" remains bounded to that one slot.
+        if (FemtoCli.isVarargsParam(param) && !param.param.index().contains("..")
+                && param.indexRange[0] == param.indexRange[1]) {
+            return new int[]{param.indexRange[0], -1};
+        }
+        return param.indexRange;
     }
 
     private static boolean rangesOverlap(int[] a, int[] b) {

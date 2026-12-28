@@ -30,8 +30,8 @@ final class SubcommandMethodWrapper implements Callable<Integer> {
             result = method.invoke(parent);
         } catch (InvocationTargetException e) {
             Throwable cause = e.getCause();
-            if (cause instanceof Exception ex) throw ex;
             if (cause instanceof Error er) throw er;
+            if (cause != null) throw new FemtoCli.ExecutionFailure(cause);
             throw e;
         }
         if (result instanceof Integer i) return i;

@@ -8,10 +8,12 @@ import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Reproducing tests for new bugs found during code review (April 2026).
@@ -178,7 +180,7 @@ class CodeReviewBugReproTest {
             final String id = String.valueOf(i);
             new Thread(() -> {
                 try {
-                    startLatch.await();
+                    assertTrue(startLatch.await(30, TimeUnit.SECONDS), "start latch timed out");
                     var res = FemtoCli.builder().runCaptured(new ThreadSafeCmd(), "--id=A" + id);
                     if (!res.out().contains("ID=A" + id)) {
                         failures.incrementAndGet();
@@ -194,7 +196,7 @@ class CodeReviewBugReproTest {
 
             new Thread(() -> {
                 try {
-                    startLatch.await();
+                    assertTrue(startLatch.await(30, TimeUnit.SECONDS), "start latch timed out");
                     var res = FemtoCli.builder().runCaptured(new ThreadSafeCmd(), "--id=B" + id);
                     if (!res.out().contains("ID=B" + id)) {
                         failures.incrementAndGet();
@@ -210,7 +212,8 @@ class CodeReviewBugReproTest {
         }
 
         startLatch.countDown();
-        doneLatch.await();
+        // bounded wait: a capture-lock regression must fail the test, not hang the JVM
+        assertTrue(doneLatch.await(60, TimeUnit.SECONDS), "workers did not finish within 60 s (possible deadlock)");
 
         assertThat(failures.get())
                 .as("Thread safety failures: %s", corrupted.get())

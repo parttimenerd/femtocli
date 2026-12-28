@@ -10,6 +10,8 @@ import java.util.concurrent.Callable;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class AgentArgsTest {
@@ -384,6 +386,7 @@ class AgentArgsTest {
         assertEquals(0, res.exitCode());
         assertEquals("""
                 Usage: root,sub,[hV],req=<req>,[flag]
+                Sub command
                 Options:
                       flag        flag
                   h, help         Show this help message and exit.
@@ -516,6 +519,7 @@ class AgentArgsTest {
         assertEquals(0, res.exitCode());
         assertThat(res.out()).isEqualTo("""
                 Usage: deep-root,[hV],[COMMAND]
+                Deep root
                 Options:
                   h, help         Show this help message and exit.
                   V, version      Print version information and exit.
@@ -530,6 +534,7 @@ class AgentArgsTest {
         assertEquals(0, res.exitCode());
         assertThat(res.out()).isEqualTo("""
                 Usage: deep-root,l1,[hV],[COMMAND]
+                Level1
                 Options:
                   h, help         Show this help message and exit.
                   V, version      Print version information and exit.
@@ -544,6 +549,7 @@ class AgentArgsTest {
         assertEquals(0, res.exitCode());
         assertThat(res.out().trim()).isEqualTo("""
                 Usage: deep-root,l1,l2,[hV],req=<req>,[x=<x>],[flag]
+                Level2
                 Options:
                       flag        flag
                   h, help         Show this help message and exit.
@@ -595,17 +601,25 @@ class AgentArgsTest {
     // (e.g. filter meta-flags like --logToFile) without losing custom builder config.
 
     private static RunResult runAgentWithArgv(String... argv) {
+        return runAgentWithArgv(new TypesCmd(), argv);
+    }
+
+    private static RunResult runAgentWithArgv(TypesCmd cmd, String... argv) {
         var outBuf = new ByteArrayOutputStream();
         var errBuf = new ByteArrayOutputStream();
-        int code = FemtoCli.runAgent(new TypesCmd(),
+        int code = FemtoCli.runAgent(cmd,
                 new PrintStream(outBuf), new PrintStream(errBuf), argv);
         return new RunResult(outBuf.toString(), errBuf.toString(), code);
     }
 
     @Test
     void runAgent_argv_basicOptionsParsed() {
-        var res = runAgentWithArgv("--string=hello", "-b", "-i", "34");
+        var cmd = new TypesCmd();
+        var res = runAgentWithArgv(cmd, "--string=hello", "-b", "-i", "34");
         assertEquals(0, res.exitCode());
+        assertEquals("hello", cmd.stringVal);
+        assertEquals(34, cmd.intVal);
+        assertTrue(cmd.boolVal);
     }
 
     @Test
@@ -623,7 +637,15 @@ class AgentArgsTest {
         String[] filtered = java.util.Arrays.stream(all)
                 .filter(t -> !t.equals("--logToFile"))
                 .toArray(String[]::new);
-        var res = runAgentWithArgv(filtered);
+        var cmd = new TypesCmd();
+        var res = runAgentWithArgv(cmd, filtered);
         assertEquals(0, res.exitCode());
+        assertEquals("hello", cmd.stringVal);
+        assertEquals(1, cmd.intVal);
+        // control: without filtering, the meta-flag is an unknown option and nothing is dispatched
+        var unfiltered = new TypesCmd();
+        var control = runAgentWithArgv(unfiltered, all);
+        assertNotEquals(0, control.exitCode());
+        assertThat(control.err()).contains("Unknown option");
     }
 }

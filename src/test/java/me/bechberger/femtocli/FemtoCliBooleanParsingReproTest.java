@@ -8,6 +8,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Minimal reproduction for FemtoCli boolean option parsing.
@@ -36,10 +38,13 @@ class FemtoCliBooleanParsingReproTest {
         var out = new ByteArrayOutputStream();
         var err = new ByteArrayOutputStream();
 
-        int exit = FemtoCli.run(new Cmd(), new PrintStream(out), new PrintStream(err),
+        var cmd = new Cmd();
+        int exit = FemtoCli.run(cmd, new PrintStream(out), new PrintStream(err),
                 "--boxed=false");
 
         assertEquals(0, exit, "FemtoCli should accept an explicit boolean value for boxed Boolean");
+        assertEquals(Boolean.FALSE, cmd.boxed);
+        assertEquals("", err.toString());
     }
 
     @Test
@@ -47,10 +52,13 @@ class FemtoCliBooleanParsingReproTest {
         var out = new ByteArrayOutputStream();
         var err = new ByteArrayOutputStream();
 
-        int exit = FemtoCli.run(new Cmd(), new PrintStream(out), new PrintStream(err),
+        var cmd = new Cmd();
+        int exit = FemtoCli.run(cmd, new PrintStream(out), new PrintStream(err),
                 "--prim");
 
         assertEquals(0, exit, "FemtoCli should accept primitive boolean flags without a value");
+        assertTrue(cmd.prim);
+        assertEquals("", err.toString());
     }
 
     @Test
@@ -58,9 +66,12 @@ class FemtoCliBooleanParsingReproTest {
         var out = new ByteArrayOutputStream();
         var err = new ByteArrayOutputStream();
 
-        int exit = FemtoCli.run(new Cmd(), new PrintStream(out), new PrintStream(err),
+        var cmd = new Cmd();
+        int exit = FemtoCli.run(cmd, new PrintStream(out), new PrintStream(err),
                 "--prim=false");
 
         assertEquals(0, exit, "FemtoCli should accept an explicit boolean value for primitive boolean too");
+        assertFalse(cmd.prim);
+        assertEquals("", err.toString());
     }
 }

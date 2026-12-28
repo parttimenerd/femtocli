@@ -48,7 +48,8 @@ public class BooleanOptionConverterTest {
     void missingValueFails() {
         Cmd cmd = new Cmd();
         RunResult res = FemtoCli.builder().runCaptured(cmd, "--turn");
-        assertNotEquals(0, res.exitCode());
-        assertTrue(res.err().contains("Missing value") || res.err().contains("Invalid"));
+        assertEquals(2, res.exitCode());
+        assertTrue(res.err().contains("Missing value for option: --turn"), res.err());
+        assertNull(cmd.turn);
     }
 }

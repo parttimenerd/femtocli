@@ -50,14 +50,14 @@ public class RangeParsingValidationTest {
         // Single value range like "5" (arity 5..5)
         @Command(name = "cmd")
         class Cmd implements Runnable {
-            @Option(names = "--opt", arity = "5")
+            @Option(names = "--opt", arity = "5", split = ",")
             String[] opt;
             @Override
             public void run() {}
         }
         
         Cmd cmd = new Cmd();
-        RunResult res = FemtoCli.builder().runCaptured(cmd, "--opt=a", "--opt=b", "--opt=c", "--opt=d", "--opt=e");
+        RunResult res = FemtoCli.builder().runCaptured(cmd, "--opt=a,b,c,d,e");
         assertEquals(0, res.exitCode());
         assertEquals(5, cmd.opt.length);
     }

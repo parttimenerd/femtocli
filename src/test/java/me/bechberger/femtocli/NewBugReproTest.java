@@ -69,6 +69,9 @@ class NewBugReproTest {
         var cmd = new EndOfOptionsCmd();
         RunResult result = FemtoCli.runCaptured(cmd, "--", "-V");
         assertEquals(0, result.exitCode(), "Expected 0 exit code, -V after -- should be a positional");
+        assertEquals(List.of("-V"), cmd.args, "-V after -- must be bound as a positional");
+        assertFalse(result.out().contains("unknown"), "no version output may be emitted for a positional -V");
+        assertEquals("", result.err());
     }
 
 
@@ -318,13 +321,9 @@ class NewBugReproTest {
     void emptyOptionNamesArrayThrowsMeaningful() {
         // An @Option with empty names should fail with a clear error, not AIOOB
         var cmd = new EmptyOptionNamesCmd();
-        try {
-            FemtoCli.runCaptured(cmd, "--help");
-            // If it doesn't throw, that's also fine (help was printed)
-        } catch (ArrayIndexOutOfBoundsException e) {
-            fail("Empty @Option(names={}) should not cause ArrayIndexOutOfBoundsException: " + e.getMessage());
-        } catch (Exception e) {
-            // Any other meaningful error is acceptable
-        }
+        RunResult result = FemtoCli.runCaptured(cmd, "--help");
+        assertEquals(1, result.exitCode(), "an invalid declaration must be a configuration failure, not success");
+        assertTrue(result.err().contains("@Option") && result.err().contains("names"),
+                "diagnostic must name the annotation and the empty names: " + result.err());
     }
 }

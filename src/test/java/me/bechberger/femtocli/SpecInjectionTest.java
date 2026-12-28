@@ -105,14 +105,29 @@ class SpecInjectionTest {
             }
         }
 
-        // Two independent runs should not interfere. We don't use real parallelism to keep it deterministic,
-        // but the synchronized block documents the intended usage.
-        RunResult r1 = FemtoCli.builder().runCaptured(new SpecSyncCmd());
-        RunResult r2 = FemtoCli.builder().runCaptured(new SpecSyncCmd());
-
-        assertEquals(0, r1.exitCode(), r1.err());
-        assertEquals(0, r2.exitCode(), r2.err());
-        assertTrue(r1.out().contains("Usage: spec-sync"));
-        assertTrue(r2.out().contains("Usage: spec-sync"));
+        // Overlapping runs from several threads must each get their own Spec and their own captured streams.
+        int runs = 8;
+        java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newFixedThreadPool(runs);
+        try {
+            java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
+            java.util.List<java.util.concurrent.Future<RunResult>> futures = new java.util.ArrayList<>();
+            for (int i = 0; i < runs; i++) {
+                futures.add(executor.submit(() -> {
+                    assertTrue(start.await(10, java.util.concurrent.TimeUnit.SECONDS));
+                    return FemtoCli.builder().runCaptured(new SpecSyncCmd());
+                }));
+            }
+            start.countDown();
+            for (var future : futures) {
+                RunResult r = future.get(30, java.util.concurrent.TimeUnit.SECONDS);
+                assertEquals(0, r.exitCode(), r.err());
+                assertTrue(r.out().contains("Usage: spec-sync"), r.out());
+                assertEquals(1, r.out().split("Usage: spec-sync", -1).length - 1, "no output of another run: " + r.out());
+            }
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        } finally {
+            executor.shutdownNow();
+        }
     }
 }

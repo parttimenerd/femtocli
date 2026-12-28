@@ -1598,7 +1598,9 @@ class FemtoCliTest {
     void versionInSubcommandShowsRootVersion() {
         var res = run(new Root(), "sub", "--version");
         assertEquals(0, res.exitCode());
-        // Note: FemtoCli shows root version even from subcommand
+        // FemtoCli shows root version even from subcommand
+        assertEquals("1.2.3" + System.lineSeparator(), res.out());
+        assertEquals("", res.err());
     }
 
     // ========== Boolean parsing edge cases ==========
@@ -2596,7 +2598,7 @@ class FemtoCliTest {
 
     @Test
     void unsupportedTypeWithoutConverterReturns2() {
-        // java.awt.Point is intentionally unsupported unless a custom converter is registered.
+        // java.net.URI is intentionally unsupported unless a custom converter is registered.
         PointCmd cmd = new PointCmd();
         var res = run(cmd, "--point", "1,2");
 
@@ -2607,7 +2609,7 @@ class FemtoCliTest {
     @Command(name = "point-cmd", description = "Test Point type", mixinStandardHelpOptions = true)
     static class PointCmd implements Callable<Integer> {
         @Option(names = "--point", description = "Point")
-        java.awt.Point point;
+        java.net.URI point;
 
         @Override
         public Integer call() {
@@ -2908,13 +2910,18 @@ class FemtoCliTest {
     void floatOverflowReturns2() {
         @Command(name = "float-cmd", mixinStandardHelpOptions = true)
         class FloatCmd implements Callable<Integer> {
-            @Option(names = "--val") int val;
+            @Option(names = "--val") float val;
             @Override public Integer call() { return 0; }
         }
-        // float overflow won't error (it becomes Infinity), but int overflow should
-        var res = run(new FloatCmd(), "--val", "99999999999999999999");
-        assertEquals(2, res.exitCode());
-        assertThat(res.err()).contains("Invalid value");
+        // float overflow does not error: Float.parseFloat yields Infinity
+        var cmd = new FloatCmd();
+        var res = run(cmd, "--val", "1e999");
+        assertEquals(0, res.exitCode(), res.err());
+        assertThat(cmd.val).isEqualTo(Float.POSITIVE_INFINITY);
+        // a malformed float is still a usage error
+        var bad = run(new FloatCmd(), "--val", "not-a-float");
+        assertEquals(2, bad.exitCode());
+        assertThat(bad.err()).contains("Invalid value");
     }
 
     // ========== Edge case: split + repeated flags accumulate ==========

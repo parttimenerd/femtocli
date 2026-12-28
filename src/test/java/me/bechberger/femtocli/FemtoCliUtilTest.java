@@ -38,9 +38,9 @@ public class FemtoCliUtilTest {
     @Test
     public void testParseDurationInvalidFormat() {
         assertThrows(IllegalArgumentException.class, () -> FemtoCli.parseDuration(""));
-        assertThrows(IllegalArgumentException.class, () -> FemtoCli.parseDuration("10"), "Missing unit in duration: 10");
-        assertThrows(IllegalArgumentException.class, () -> FemtoCli.parseDuration("s"), "Empty number in duration: s");
-        assertThrows(IllegalArgumentException.class, () -> FemtoCli.parseDuration("10xs"), "Invalid duration unit: xs");
+        assertEquals("Missing unit in duration: 10", assertThrows(IllegalArgumentException.class, () -> FemtoCli.parseDuration("10")).getMessage());
+        assertEquals("Empty number in duration: s", assertThrows(IllegalArgumentException.class, () -> FemtoCli.parseDuration("s")).getMessage());
+        assertEquals("Invalid duration unit: xs", assertThrows(IllegalArgumentException.class, () -> FemtoCli.parseDuration("10xs")).getMessage());
     }
 
     @Test

@@ -8,9 +8,12 @@ import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
+import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.Method;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
+import java.lang.reflect.TypeVariable;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.*;
@@ -29,6 +32,22 @@ public final class FemtoCli {
         private final Map<Class<?>, TypeConverter<?>> converters = new HashMap<>();
         private final Set<Class<?>> removedCommands = new HashSet<>();
         private CommandConfig commandConfig = new CommandConfig();
+        private CaptureMode captureMode = CaptureMode.THREAD;
+
+        /**
+         * Choose how {@code runCaptured} captures {@code System.out}/{@code System.err}: {@link CaptureMode#THREAD}
+         * (default, calling thread only, lock-free) or {@link CaptureMode#GLOBAL} (every thread, serialized).
+         */
+        public Builder captureMode(CaptureMode mode) {
+            this.captureMode = Objects.requireNonNull(mode);
+            return this;
+        }
+
+        /** Like {@link #runCaptured} for a comma-separated agent argument string. */
+        public RunResult runAgentCaptured(Object root, String agentArgs) {
+            return FemtoCli.captureExecute(root, AgentArgs.toArgv(agentArgs), converters, commandConfig, true,
+                    removedCommands, captureMode);
+        }
 
         public <T> Builder registerType(Class<T> type, TypeConverter<T> converter) {
             converters.put(Objects.requireNonNull(type), Objects.requireNonNull(converter));
@@ -71,7 +90,7 @@ public final class FemtoCli {
         }
 
         public RunResult runCaptured(Object root, String... args) {
-            return FemtoCli.captureExecute(root, args, converters, commandConfig, false, removedCommands);
+            return FemtoCli.captureExecute(root, args, converters, commandConfig, false, removedCommands, captureMode);
         }
 
         /**
@@ -183,7 +202,7 @@ public final class FemtoCli {
 
     public static RunResult runAgentCaptured(Object root, String agentArgs) {
         String[] argv = AgentArgs.toArgv(agentArgs);
-        return captureExecute(root, argv, Map.of(), new CommandConfig(), true, Set.of());
+        return captureExecute(root, argv, Map.of(), new CommandConfig(), true, Set.of(), CaptureMode.THREAD);
     }
 
     /** Parse agent args into command objects without invoking Runnable/Callable methods. */
@@ -192,51 +211,164 @@ public final class FemtoCli {
         return parseExecute(root, System.out, System.err, argv, Map.of(), new CommandConfig(), true, Set.of());
     }
 
-    private static final Object CAPTURE_LOCK = new Object();
+    /**
+     * Per-run, thread-confined capture of {@link System#out}/{@link System#err}.
+     *
+     * <p>While at least one captured run is active, {@code System.out} and {@code System.err} are replaced
+     * (once, reference counted) by routers that write to the capture of the <em>calling thread</em>, and to the
+     * original stream for every thread that is not inside a captured run. No lock is held while a command runs,
+     * so a captured command may wait for another thread's captured run, and concurrent captured runs never mix
+     * their output. The routers are removed again when the last captured run ends.
+     */
+    private static final class Capture {
+        final PrintStream out;
+        final PrintStream err;
+        Capture(PrintStream out, PrintStream err) { this.out = out; this.err = err; }
+    }
+
+    private static final ThreadLocal<Capture> CURRENT_CAPTURE = new ThreadLocal<>();
+    /** The active {@link CaptureMode#GLOBAL} capture (receives writes of threads without their own capture). */
+    private static volatile Capture GLOBAL_CAPTURE;
+    private static final java.util.concurrent.locks.ReentrantLock GLOBAL_CAPTURE_LOCK =
+            new java.util.concurrent.locks.ReentrantLock(true);
+    static final long GLOBAL_CAPTURE_TIMEOUT_DEFAULT_MS = 10_000;
+    private static final Object CAPTURE_INSTALL_LOCK = new Object();
+    private static int activeCaptures;
+    private static PrintStream originalOut;
+    private static PrintStream originalErr;
+    private static PrintStream routerOut;
+    private static PrintStream routerErr;
+
+    private static PrintStream newRouter(boolean error, PrintStream fallback) {
+        return new PrintStream(new java.io.OutputStream() {
+            private PrintStream target() {
+                Capture capture = CURRENT_CAPTURE.get();
+                if (capture == null) capture = GLOBAL_CAPTURE;
+                return capture != null ? (error ? capture.err : capture.out) : fallback;
+            }
+            @Override public void write(int b) { target().write(b); }
+            @Override public void write(byte[] b, int off, int len) { target().write(b, off, len); }
+            @Override public void flush() { target().flush(); }
+        }, true, StandardCharsets.UTF_8);
+    }
+
+    private static void installCaptureRouters() {
+        synchronized (CAPTURE_INSTALL_LOCK) {
+            if (activeCaptures++ == 0) {
+                originalOut = System.out;
+                originalErr = System.err;
+                routerOut = newRouter(false, originalOut);
+                routerErr = newRouter(true, originalErr);
+                System.setOut(routerOut);
+                System.setErr(routerErr);
+            }
+        }
+    }
+
+    private static void uninstallCaptureRouters() {
+        synchronized (CAPTURE_INSTALL_LOCK) {
+            if (--activeCaptures == 0) {
+                // only undo what we did: someone may have replaced the streams in the meantime
+                if (System.out == routerOut) System.setOut(originalOut);
+                if (System.err == routerErr) System.setErr(originalErr);
+                originalOut = originalErr = routerOut = routerErr = null;
+            }
+        }
+    }
 
     /**
-     * Runs the CLI, capturing {@link System#out} and {@link System#err} into a {@link RunResult}.
+     * Runs the CLI, capturing {@link System#out} and {@link System#err} of the calling thread into a {@link RunResult}.
      *
-     * <p><strong>Thread safety:</strong> This method synchronizes on {@code CAPTURE_LOCK} to
-     * prevent concurrent global {@code System.out}/{@code System.err} mutations.
-     * However, a concurrent call to a non-capturing method like {@link #run(Object, String...)}
-     * (which reads {@code System.out} without acquiring the lock) may observe the
-     * temporarily redirected stream. In typical single-threaded CLI usage this is not an issue.
+     * <p><strong>Thread safety:</strong> the capture is per run and confined to the calling thread (see
+     * {@link Capture}); concurrent captured runs on different threads are independent, captured runs may nest,
+     * and no global lock is held while the command executes. Output that a command writes to {@code System.out}
+     * from a thread it started itself is not captured (use the {@code Spec} streams).
      */
     private static RunResult captureExecute(Object root, String[] args,
                                             Map<Class<?>, TypeConverter<?>> converters,
                                             CommandConfig commandConfig,
                                             boolean agentMode,
-                                            Set<Class<?>> removedCommands) {
+                                            Set<Class<?>> removedCommands,
+                                            CaptureMode mode) {
+        boolean global = mode == CaptureMode.GLOBAL;
+        if (global) acquireGlobalCapture();
+        try {
+            return captureExecuteLocked(root, args, converters, commandConfig, agentMode, removedCommands, global);
+        } finally {
+            if (global) GLOBAL_CAPTURE_LOCK.unlock();
+        }
+    }
+
+    private static void acquireGlobalCapture() {
+        long timeout = Long.getLong("femtocli.globalCaptureTimeoutMillis", GLOBAL_CAPTURE_TIMEOUT_DEFAULT_MS);
+        try {
+            if (!GLOBAL_CAPTURE_LOCK.tryLock(timeout, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                Thread holder = GLOBAL_HOLDER;
+                throw new IllegalStateException("Timed out after " + timeout + " ms waiting for the GLOBAL output capture"
+                        + " held by thread '" + (holder != null ? holder.getName() : "unknown") + "'."
+                        + " A command running in a GLOBAL capture must not wait for another GLOBAL captured run;"
+                        + " use CaptureMode.THREAD (the default) for delegated execution");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while waiting for the GLOBAL output capture", e);
+        }
+    }
+
+    private static volatile Thread GLOBAL_HOLDER;
+
+    private static RunResult captureExecuteLocked(Object root, String[] args,
+                                            Map<Class<?>, TypeConverter<?>> converters,
+                                            CommandConfig commandConfig,
+                                            boolean agentMode,
+                                            Set<Class<?>> removedCommands,
+                                            boolean global) {
         ByteArrayOutputStream outStream = new ByteArrayOutputStream();
         ByteArrayOutputStream errStream = new ByteArrayOutputStream();
-        PrintStream out = new PrintStream(outStream);
-        PrintStream err = new PrintStream(errStream);
-        synchronized (CAPTURE_LOCK) {
-            PrintStream oldOut = System.out;
-            PrintStream oldErr = System.err;
-            System.setOut(out);
-            System.setErr(err);
-            try {
-                int exitCode = execute(root, out, err, args, converters, commandConfig, agentMode, removedCommands);
-                return new RunResult(outStream.toString(), errStream.toString(), exitCode);
-            } finally {
-                System.setOut(oldOut);
-                System.setErr(oldErr);
+        PrintStream out = new PrintStream(outStream, true, StandardCharsets.UTF_8);
+        PrintStream err = new PrintStream(errStream, true, StandardCharsets.UTF_8);
+        Capture previous = CURRENT_CAPTURE.get();
+        Capture previousGlobal = GLOBAL_CAPTURE;
+        Thread previousHolder = GLOBAL_HOLDER;
+        Capture capture = new Capture(out, err);
+        installCaptureRouters();
+        // the calling thread always writes to its own capture (also in GLOBAL mode); GLOBAL adds all other threads
+        CURRENT_CAPTURE.set(capture);
+        if (global) {
+            GLOBAL_CAPTURE = capture;
+            GLOBAL_HOLDER = Thread.currentThread();
+        }
+        try {
+            int exitCode = execute(root, out, err, args, converters, commandConfig, agentMode, removedCommands);
+            return new RunResult(outStream.toString(StandardCharsets.UTF_8),
+                    errStream.toString(StandardCharsets.UTF_8), exitCode);
+        } finally {
+            if (previous == null) CURRENT_CAPTURE.remove(); else CURRENT_CAPTURE.set(previous);
+            if (global) {
+                GLOBAL_CAPTURE = previousGlobal;
+                GLOBAL_HOLDER = previousHolder;
             }
+            uninstallCaptureRouters();
         }
     }
 
     private static final String PARSE_MODE_HELP_MSG =
             "--help/--version are not supported in parse mode; use run/runCaptured instead";
 
-    private static void rejectHelpVersion(Deque<String> tokens, boolean agentMode) {
-        if (isHelpOrVersionToken(tokens, agentMode)) {
+    private static void rejectHelpVersion(Deque<String> tokens, boolean agentMode,
+                                          Object cmd, CommandConfig commandConfig) {
+        Command ann = cmd.getClass().getAnnotation(Command.class);
+        if (commandConfig.effectiveMixinStandardHelpOptions(ann)
+                && isHelpOrVersionToken(tokens, agentMode)) {
             throw new IllegalArgumentException(PARSE_MODE_HELP_MSG);
         }
     }
 
     private static void validateDefaultSubcommandListed(Class<?> defaultSub, Command ann, Class<?> cmdClass) {
+        if (defaultSub.getAnnotation(Command.class) == null) {
+            throw new IllegalArgumentException(
+                    "defaultSubcommand " + defaultSub.getName() + " must carry @Command");
+        }
         for (Class<?> s : ann.subcommands()) {
             if (s == defaultSub) return;
         }
@@ -266,7 +398,20 @@ public final class FemtoCli {
                                CommandConfig commandConfig,
                                boolean agentMode,
                                Set<Class<?>> removedCommands) {
-        return (int) executeInternal(instantiateRoot(root), out, err, args, converters,
+        Object command;
+        try {
+            command = instantiateRoot(root);
+        } catch (IllegalArgumentException e) {
+            if (root instanceof Class<?>
+                    && e.getCause() instanceof java.lang.reflect.InvocationTargetException ite) {
+                Throwable failure = ite.getCause() != null ? ite.getCause() : ite;
+                if (failure instanceof Error error) throw error;
+                reportExecutionFailure(err, failure);
+                return 1;
+            }
+            throw e;
+        }
+        return (int) executeInternal(command, out, err, args, converters,
                 commandConfig, agentMode, removedCommands, false);
     }
 
@@ -292,8 +437,10 @@ public final class FemtoCli {
                                           boolean parseOnly) {
         UsageContext previous = USAGE_CONTEXT.get();
         Set<Class<?>> previousRemoved = REMOVED_COMMANDS.get();
+        Map<Class<?>, TypeConverter<?>> previousConverters = REGISTERED_CONVERTERS.get();
         try {
             REMOVED_COMMANDS.set(removedCommands);
+            REGISTERED_CONVERTERS.set(converters);
             var tokens = new ArrayDeque<String>(args.length);
             for (String a : args) tokens.add(a);
             Object cmd = root;
@@ -301,21 +448,27 @@ public final class FemtoCli {
             List<String> commandPath = new ArrayList<>();
             commandPath.add(commandName(root));
             Set<Field> preParsedFields = Set.of();
+            Set<Field> preDefaultedFields = Set.of();
+            Set<Class<?>> defaultRouteClasses = new HashSet<>();
+            List<CommandModel> deferredParentModels = new ArrayList<>();
+
+            rejectBuiltInNameClashes(root.getClass(), commandConfig, new HashSet<>());
 
             // Process commands and their options in sequence
             while (true) {
+                validateUniqueSubcommandNames(cmd.getClass());
                 // Check for help/version at current level
                 if (parseOnly) {
-                    rejectHelpVersion(tokens, agentMode);
+                    rejectHelpVersion(tokens, agentMode, cmd, commandConfig);
                 } else {
                     int hvResult = checkHelpVersion(tokens, agentMode, cmd, root, out, commandPath, commandConfig);
                     if (hvResult >= 0) return hvResult;
                 }
 
                 // If the current command has no subcommands, it's the final command
-                if (!hasSubcommands(cmd.getClass())) {
+                if (!hasSubcommands(cmd)) {
                     // Validate that no defaultSubcommand is set on a command with no reachable subcommands
-                    Command ann = cmd.getClass().getAnnotation(Command.class);
+                    Command ann = commandAnnotation(cmd);
                     if (ann != null && ann.defaultSubcommand() != void.class) {
                         validateDefaultSubcommandListed(ann.defaultSubcommand(), ann, cmd.getClass());
                     }
@@ -326,24 +479,41 @@ public final class FemtoCli {
                 CommandModel model = CommandModel.of(cmd);
                 injectSpec(model, out, err, commandPath, commandConfig, commandChain, agentMode);
                 if (agentMode) {
-                    normalizeBareOptionTokens(cmd, tokens, model);
+                    normalizeBareOptionTokens(cmd, tokens, model, converters);
                 }
-                setUsageCtx(commandPath, commandConfig, agentMode);
+                setUsageCtx(cmd, commandPath, commandConfig, agentMode);
                 parseOptions(model, cmd, tokens, converters,
-                        (USAGE_CONTEXT.get() != null ? USAGE_CONTEXT.get().commandConfig : commandConfig), true, Set.of());
-
-                // Validate prevents constraints on the parent command
-                validateRequiredOptions(cmd, model.options, model.seenFields, model.userProvidedFields);
+                        (USAGE_CONTEXT.get() != null ? USAGE_CONTEXT.get().commandConfig : commandConfig), true, Set.of(), Set.of());
 
                 // Consume leading positional parameter values for this command so that
                 // the subcommand lookup below sees the actual subcommand name.
                 List<String> parentPositionals = consumeLeadingPositionalTokens(cmd, tokens, model, agentMode);
 
+                // A parent positional need not end subcommand routing: parse following parent options,
+                // then reconsider the next positional as a possible child name.
+                if (!tokens.isEmpty() && !model.endOfOptionsSeen) {
+                    String optionToken = tokens.peekFirst();
+                    int equals = optionToken.indexOf('=');
+                    String optionName = equals >= 0 ? optionToken.substring(0, equals) : optionToken;
+                    if (model.optionsByName.containsKey(optionName)) {
+                        parseOptions(model, cmd, tokens, converters, commandConfig, true,
+                                model.userProvidedFields != null ? model.userProvidedFields : Set.of(),
+                                model.defaultedFields != null ? model.defaultedFields : Set.of());
+                    }
+                }
+
                 // After parsing options, check if there's a subcommand
-                if (tokens.isEmpty()) {
+                // Positionals already consumed for the parent still belong to a declared default
+                // subcommand (routing must not depend on which token happens to be last).
+                Command emptyAnn = commandAnnotation(cmd);
+                boolean defaultRoutesPositionals = !parentPositionals.isEmpty() && emptyAnn != null
+                        && emptyAnn.defaultSubcommand() != void.class
+                        && !isCommandRemoved(emptyAnn.defaultSubcommand());
+                if (tokens.isEmpty() && !defaultRoutesPositionals) {
+                    validateRequiredOptions(cmd, model.options, model.seenFields, model.userProvidedFields);
                     bindPositionals(cmd, parentPositionals, model.parameters, converters);
                     if (parseOnly) return cmd;
-                    setUsageCtx(commandPath, commandConfig, agentMode);
+                    setUsageCtx(cmd, commandPath, commandConfig, agentMode);
                     return invoke(cmd);
                 }
 
@@ -351,13 +521,15 @@ public final class FemtoCli {
                 // (but not if end-of-options marker was seen — tokens after "--" are positional)
                 if (!model.endOfOptionsSeen) {
                     if (parseOnly) {
-                        rejectHelpVersion(tokens, agentMode);
+                        rejectHelpVersion(tokens, agentMode, cmd, commandConfig);
                     } else {
-                        int hvResult = checkHelpVersion(tokens, agentMode, cmd, root, out, commandPath, commandConfig);
-                        if (hvResult >= 0) {
+                        Command ann = commandAnnotation(cmd);
+                        if (commandConfig.effectiveMixinStandardHelpOptions(ann)
+                                && isHelpOrVersionToken(tokens, agentMode)) {
                             maybeBindPositionals(cmd, parentPositionals, model, converters);
-                            return hvResult;
                         }
+                        int hvResult = checkHelpVersion(tokens, agentMode, cmd, root, out, commandPath, commandConfig);
+                        if (hvResult >= 0) return hvResult;
                     }
                 }
 
@@ -367,9 +539,11 @@ public final class FemtoCli {
                 // all remaining tokens are positional arguments.
                 if (!model.endOfOptionsSeen) {
                     // Check for subcommand class
-                    Class<?> sub = findSubcommand(cmd.getClass(), next);
+                    Class<?> sub = findSubcommand(cmd, next);
                     if (sub != null) {
+                        deferredParentModels.add(model);
                         tokens.removeFirst();
+                        defaultRouteClasses.clear();
                         maybeBindPositionals(cmd, parentPositionals, model, converters);
                         commandChain.add(cmd);
                         var subCtor = sub.getDeclaredConstructor();
@@ -382,40 +556,60 @@ public final class FemtoCli {
                     // Check for @Command method
                     Method method = findSubcommandMethod(cmd.getClass(), next);
                     if (method != null) {
+                        deferredParentModels.add(model);
                         tokens.removeFirst();
                         maybeBindPositionals(cmd, parentPositionals, model, converters);
                         Command mc = method.getAnnotation(Command.class);
                         if (mc != null && !mc.name().isBlank()) {
                             commandPath.add(mc.name());
                         }
-                        setUsageCtx(commandPath, commandConfig, agentMode);
                         method.setAccessible(true);
                         var wrapper = new SubcommandMethodWrapper(cmd, method);
-                        parseInto(wrapper, out, err, tokens, converters, Set.of(), agentMode, commandChain);
-                        if (parseOnly) return cmd;
-                        return wrapper.call();
+                        injectSpec(CommandModel.of(cmd), out, err, commandPath,
+                                commandConfig, commandChain, agentMode);
+                        defaultRouteClasses.clear();
+                        if (parseOnly) {
+                            setUsageCtx(wrapper, commandPath, commandConfig, agentMode);
+                            parseInto(wrapper, out, err, tokens, converters, Set.of(), agentMode, commandChain);
+                            for (CommandModel parentModel : deferredParentModels) {
+                                validateRequiredOptions(parentModel.cmd, parentModel.options,
+                                        parentModel.seenFields, parentModel.userProvidedFields);
+                            }
+                            return cmd;
+                        }
+                        commandChain.add(cmd);
+                        cmd = wrapper;
+                        continue;
                     }
                 }
 
-                // Bare "help" token in subcommand position → treat as --help
-                // (but not after "--" end-of-options marker)
-                if (!model.endOfOptionsSeen && "help".equals(next)) {
+                // Bare "help" is an alias only while generated standard help is enabled.
+                boolean standardHelpEnabled = commandConfig.effectiveMixinStandardHelpOptions(
+                        cmd.getClass().getAnnotation(Command.class));
+                if (!model.endOfOptionsSeen && standardHelpEnabled && "help".equals(next)) {
                     if (parseOnly) {
                         throw new IllegalArgumentException(PARSE_MODE_HELP_MSG);
                     }
                     maybeBindPositionals(cmd, parentPositionals, model, converters);
-                    setUsageCtx(commandPath, commandConfig, agentMode);
+                    setUsageCtx(cmd, commandPath, commandConfig, agentMode);
                     usage(cmd, out);
                     return commandConfig.helpExitCode;
                 }
 
                 // No subcommand found – check for a default subcommand
-                Command cmdAnn = cmd.getClass().getAnnotation(Command.class);
+                Command cmdAnn = commandAnnotation(cmd);
                 Class<?> defaultSub = cmdAnn != null ? cmdAnn.defaultSubcommand() : void.class;
                 if (defaultSub != void.class && !isCommandRemoved(defaultSub)) {
+                    deferredParentModels.add(model);
                     validateDefaultSubcommandListed(defaultSub, cmdAnn, cmd.getClass());
+                    defaultRouteClasses.add(cmd.getClass());
+                    if (!defaultRouteClasses.add(defaultSub)) {
+                        throw new IllegalArgumentException("Cyclic defaultSubcommand routing: "
+                                + cmd.getClass().getName() + " -> " + defaultSub.getName());
+                    }
                     // Put positionals back – they become positionals for the default subcommand
                     for (int i = parentPositionals.size() - 1; i >= 0; i--) tokens.addFirst(parentPositionals.get(i));
+                    if (model.endOfOptionsSeen) tokens.addFirst("--");
                     commandChain.add(cmd);
                     var defCtor = defaultSub.getDeclaredConstructor();
                     defCtor.setAccessible(true);
@@ -423,9 +617,11 @@ public final class FemtoCli {
                     commandPath.add(commandName(cmd));
                     continue;
                 }
+                // Required options are validated by the full final parse (not the pre-positional prefix).
                 // Put positionals back for parseInto
                 for (int i = parentPositionals.size() - 1; i >= 0; i--) tokens.addFirst(parentPositionals.get(i));
                 preParsedFields = model.userProvidedFields != null ? model.userProvidedFields : Set.of();
+                preDefaultedFields = model.defaultedFields;
                 // Propagate end-of-options marker so final parsing respects it
                 if (model.endOfOptionsSeen) {
                     tokens.addFirst("--");
@@ -434,8 +630,13 @@ public final class FemtoCli {
             }
 
             // Final command: full parsing (options + positionals + required validation)
-            setUsageCtx(commandPath, commandConfig, agentMode);
-            parseInto(cmd, out, err, tokens, converters, preParsedFields, agentMode, commandChain);
+            for (CommandModel parentModel : deferredParentModels) {
+                validateRequiredOptions(parentModel.cmd, parentModel.options,
+                        parentModel.seenFields, parentModel.userProvidedFields);
+            }
+            setUsageCtx(cmd, commandPath, commandConfig, agentMode);
+            parseInto(cmd, out, err, tokens, converters, preParsedFields,
+                    preDefaultedFields, agentMode, commandChain);
             if (parseOnly) return cmd;
             return invoke(cmd);
 
@@ -457,8 +658,8 @@ public final class FemtoCli {
             }
             PrintStream errorStream = commandConfig.usageErrorsToStdout ? out : err;
             errorStream.println("Error: " + e.getMessage());
-            if (commandConfig.alertOnMixedStyleInAgent) {
-                String hint = buildMixedStyleHint(e.cmd != null ? e.cmd : root, args);
+            if (agentMode && commandConfig.alertOnMixedStyleInAgent) {
+                String hint = buildMixedStyleHint(e.cmd != null ? e.cmd : root, args, commandConfig);
                 if (hint != null) {
                     errorStream.println(
                             "You may have used CLI-style options — try the agent form: " + hint);
@@ -472,31 +673,63 @@ public final class FemtoCli {
         } catch (FieldIsFinalException | IllegalStateException | IllegalArgumentException e) {
             throw e;
         } catch (Exception e) {
-            String msg = e.getMessage();
+            // One rule for every execution failure (command, converter, verifier, constructor): exit 1,
+            // one line "Error: <exception class>: <message>" on stderr, stack trace only with -Dfemtocli.stacktrace=true.
+            Throwable failure = e instanceof ExecutionFailure ef ? ef.getCause()
+                    : e instanceof java.lang.reflect.InvocationTargetException ite && ite.getCause() != null
+                    ? ite.getCause() : e;
+            if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
             if (parseOnly) {
-                throw new IllegalArgumentException(msg != null ? msg : e.toString(), e);
+                throw new IllegalArgumentException(String.valueOf(failure), e);
             }
-            err.println("Error: " + (msg != null ? msg : e.toString()));
+            reportExecutionFailure(err, failure);
             return 1;
         } finally {
             if (previous == null) USAGE_CONTEXT.remove(); else USAGE_CONTEXT.set(previous);
             if (previousRemoved == null) REMOVED_COMMANDS.remove(); else REMOVED_COMMANDS.set(previousRemoved);
+            if (previousConverters == null) REGISTERED_CONVERTERS.remove(); else REGISTERED_CONVERTERS.set(previousConverters);
         }
     }
 
-    private static void normalizeBareOptionTokens(Object cmdForErrors, Deque<String> tokens, CommandModel model) throws UsageEx {
+    /** System property that adds the stack trace of an execution failure to stderr (default: off). */
+    static final String STACKTRACE_PROPERTY = "femtocli.stacktrace";
+
+    /** An exception thrown by a command or extension (converter, verifier) while executing: exit code 1. */
+    static final class ExecutionFailure extends RuntimeException {
+        ExecutionFailure(Throwable cause) {
+            super(String.valueOf(cause), cause);
+        }
+    }
+
+    private static void reportExecutionFailure(PrintStream err, Throwable failure) {
+        err.println("Error: " + failure);
+        if (Boolean.getBoolean(STACKTRACE_PROPERTY)) failure.printStackTrace(err);
+    }
+
+    private static void normalizeBareOptionTokens(Object cmdForErrors, Deque<String> tokens, CommandModel model,
+                                                  Map<Class<?>, TypeConverter<?>> converters) throws UsageEx {
         if (tokens.isEmpty() || model == null) return;
         List<String> normalized = new ArrayList<>(tokens.size());
         boolean seenSubcommand = false;
+        boolean expectOptionValue = false;
+        boolean endOfOptions = false;
         for (String t : tokens) {
-            if (seenSubcommand) {
-                // After a subcommand token, stop normalizing — remaining tokens belong to the subcommand
+            if (seenSubcommand || endOfOptions) {
+                // After a subcommand token or "--", stop normalizing — remaining tokens are literal / belong to the subcommand
                 normalized.add(t);
+            } else if ("--".equals(t)) {
+                endOfOptions = true;
+                normalized.add(t);
+            } else if (expectOptionValue) {
+                normalized.add(t);
+                expectOptionValue = false;
             } else {
                 normalized.add(normalizeBareOptionToken(cmdForErrors, t, model));
+                OptionMeta option = t.contains("=") ? null : model.optionsByName.get(t);
+                expectOptionValue = option != null && takesSeparateValue(option, converters);
                 // Check if this token is a subcommand name (un-normalized)
                 if (!t.startsWith("-") && !t.contains("=")
-                        && (findSubcommand(cmdForErrors.getClass(), t) != null
+                        && (findSubcommand(cmdForErrors, t) != null
                             || findSubcommandMethod(cmdForErrors.getClass(), t) != null)) {
                     seenSubcommand = true;
                 }
@@ -506,19 +739,30 @@ public final class FemtoCli {
         tokens.addAll(normalized);
     }
 
+    private static boolean takesSeparateValue(OptionMeta option, Map<Class<?>, TypeConverter<?>> converters) {
+        Option opt = option.opt;
+        // every declared zero-minimum arity may occur without a value (matches parseOption)
+        if (!opt.arity().isEmpty() && parseRange(opt.arity())[0] == 0) return false;
+        Class<?> type = option.field.getType();
+        return !isBooleanType(type) || !opt.converterMethod().isBlank()
+                || opt.converter() != TypeConverter.NullTypeConverter.class || converters.containsKey(type);
+    }
+
     private static String normalizeBareOptionToken(Object cmdForErrors, String token, CommandModel model) throws UsageEx {
         if (token.isEmpty() || token.startsWith("-")) {
             return token;
         }
-        // help/version as bare tokens
-        if ("help".equals(token)) return "--help";
-        if ("version".equals(token)) return "--version";
+        // help/version as bare tokens (including the short spellings shown in agent help and explicit true)
+        // The short aliases "h" and "V" never shadow an option the application declared with that name.
+        boolean userOwnsShortName = ("h".equals(token) || "V".equals(token)) && !getCandidates(model, token, false).isEmpty();
+        if ("help".equals(token) || ("h".equals(token) && !userOwnsShortName) || "help=true".equals(token)) return "--help";
+        if ("version".equals(token) || ("V".equals(token) && !userOwnsShortName) || "version=true".equals(token)) return "--version";
 
         // Support bare boolean flags without '=' in agent mode, if unambiguous and boolean.
         // Example: "flag" is normalized to "--flag" if --flag is a known boolean option.
         if (!token.contains("=")) {
             // Keep subcommand tokens intact; command routing should win over option shorthand.
-            if (findSubcommand(cmdForErrors.getClass(), token) != null
+            if (findSubcommand(cmdForErrors, token) != null
                     || findSubcommandMethod(cmdForErrors.getClass(), token) != null) {
                 return token;
             }
@@ -527,6 +771,14 @@ public final class FemtoCli {
                 return candidates.get(0);
             }
             if (candidates.size() > 1) {
+                Set<Field> fields = new HashSet<>();
+                for (String candidate : candidates) fields.add(model.optionsByName.get(candidate).field);
+                if (fields.size() == 1) {
+                    for (String candidate : candidates) {
+                        if (candidate.startsWith("--")) return candidate;
+                    }
+                    return candidates.get(0);
+                }
                 throw new UsageEx(cmdForErrors,
                         "Ambiguous bare option '" + token + "' (use full name): " + String.join(", ", candidates));
             }
@@ -588,8 +840,13 @@ public final class FemtoCli {
         return candidates;
     }
 
+    private static Command commandAnnotation(Object cmd) {
+        if (cmd instanceof SubcommandMethodWrapper wrapper) return wrapper.methodCommand();
+        return cmd.getClass().getAnnotation(Command.class);
+    }
+
     private static String commandName(Object cmd) {
-        Command c = cmd.getClass().getAnnotation(Command.class);
+        Command c = commandAnnotation(cmd);
         return c != null && !c.name().isBlank()
                 ? c.name()
                 : cmd.getClass().getSimpleName().toLowerCase(Locale.ROOT);
@@ -616,8 +873,8 @@ public final class FemtoCli {
         if (tokens.isEmpty()) return null;
         String next = tokens.peekFirst();
         if (agentMode) {
-            if ("help".equals(next)) return "--help";
-            if ("version".equals(next)) return "--version";
+            if ("help".equals(next) || "help=true".equals(next)) return "--help";
+            if ("version".equals(next) || "version=true".equals(next)) return "--version";
         }
         return next;
     }
@@ -625,17 +882,17 @@ public final class FemtoCli {
     private static int checkHelpVersion(Deque<String> tokens, boolean agentMode,
                                             Object cmd, Object root, PrintStream out,
                                             List<String> commandPath, CommandConfig commandConfig) {
-        Command ann = cmd.getClass().getAnnotation(Command.class);
+        Command ann = commandAnnotation(cmd);
         if (!commandConfig.effectiveMixinStandardHelpOptions(ann)) return -1;
         String next = peekNormalized(tokens, agentMode);
         if (next == null) return -1;
-        if ("--help".equals(next) || "-h".equals(next)) {
-            setUsageCtx(commandPath, commandConfig, agentMode);
+        if ("--help".equals(next) || "-h".equals(next) || "--help=true".equals(next)) {
+            setUsageCtx(cmd, commandPath, commandConfig, agentMode);
             usage(cmd, out);
             return commandConfig.helpExitCode;
         }
-        if ("--version".equals(next) || "-V".equals(next)) {
-            setUsageCtx(commandPath, commandConfig, agentMode);
+        if ("--version".equals(next) || "-V".equals(next) || "--version=true".equals(next)) {
+            setUsageCtx(cmd, commandPath, commandConfig, agentMode);
             version(root, out);
             return 0;
         }
@@ -644,7 +901,8 @@ public final class FemtoCli {
 
     private static boolean isHelpOrVersionToken(Deque<String> tokens, boolean agentMode) {
         String next = peekNormalized(tokens, agentMode);
-        return "--help".equals(next) || "-h".equals(next) || "--version".equals(next) || "-V".equals(next);
+        return "--help".equals(next) || "-h".equals(next) || "--help=true".equals(next)
+                || "--version".equals(next) || "-V".equals(next) || "--version=true".equals(next);
     }
 
 
@@ -653,10 +911,13 @@ public final class FemtoCli {
      * Use {@link Spec#usage()} instead
      */
     public static void usage(Object cmd, PrintStream out) {
+        cmd = instantiateRoot(cmd);
         UsageContext ctx = USAGE_CONTEXT.get();
         if (ctx != null) {
-            // Always show the full command path (root + subcommands) in the usage line.
-            usage(cmd, ctx.commandPath, ctx.commandConfig, out, ctx.agentMode);
+            // Only the active command owns the accumulated path. Explicitly rendering an ancestor
+            // or another target must not combine its model with the active child's path.
+            List<String> path = ctx.command == cmd ? ctx.commandPath : List.of(commandName(cmd));
+            usage(cmd, path, ctx.commandConfig, out, ctx.agentMode);
             return;
         }
         usage(cmd, List.of(commandName(cmd)), new CommandConfig(), out, false);
@@ -667,10 +928,40 @@ public final class FemtoCli {
     }
 
     public static void version(Object root, PrintStream out) {
+        root = instantiateRoot(root);
         Command c = root.getClass().getAnnotation(Command.class);
         UsageContext ctx = USAGE_CONTEXT.get();
         String version = ctx != null ? ctx.commandConfig.effectiveVersion(c) : (c != null ? c.version() : "");
         out.println(!version.isBlank() ? version : "unknown");
+    }
+
+    /**
+     * Configuration error when a declared option reuses a name of the built-in help/version options while those
+     * are enabled (the built-in would silently win).
+     */
+    private static void rejectBuiltInNameClashes(Class<?> type, CommandConfig config, Set<Class<?>> visited) {
+        if (!visited.add(type) || isCommandRemoved(type)) return;
+        Command ann = type.getAnnotation(Command.class);
+        if (config.effectiveMixinStandardHelpOptions(ann)) {
+            Set<String> names;
+            try {
+                names = CommandModel.visibleOptionNamesOf(type, true);
+            } catch (CommandModel.InvalidDeclarationException e) {
+                names = Set.of(); // reported when the command is parsed
+            }
+            for (String name : names) {
+                boolean help = name.equals("-h") || name.equals("--help");
+                if (help || name.equals("-V") || name.equals("--version")) {
+                    throw new IllegalArgumentException("Option name '" + name + "' declared in " + type.getName()
+                            + " clashes with the built-in " + (help ? "help" : "version")
+                            + " option; rename the option or disable the built-in options"
+                            + " (mixinStandardHelpOptions = false)");
+                }
+            }
+        }
+        if (ann != null) {
+            for (Class<?> sub : ann.subcommands()) rejectBuiltInNameClashes(sub, config, visited);
+        }
     }
 
     private static void parseInto(Object cmd, PrintStream out, PrintStream err,
@@ -686,6 +977,16 @@ public final class FemtoCli {
                                   Set<Field> preParsedFields,
                                   boolean agentMode,
                                   List<Object> commandChain) throws Exception {
+        parseInto(cmd, out, err, tokens, converters, preParsedFields, Set.of(), agentMode, commandChain);
+    }
+
+    private static void parseInto(Object cmd, PrintStream out, PrintStream err,
+                                  Deque<String> tokens,
+                                  Map<Class<?>, TypeConverter<?>> converters,
+                                  Set<Field> preParsedFields,
+                                  Set<Field> preDefaultedFields,
+                                  boolean agentMode,
+                                  List<Object> commandChain) throws Exception {
         var model = CommandModel.of(cmd);
         UsageContext ctx = USAGE_CONTEXT.get();
         if (ctx != null) {
@@ -696,10 +997,11 @@ public final class FemtoCli {
         CommandConfig config = ctx != null ? ctx.commandConfig : new CommandConfig();
 
         if (agentMode) {
-            normalizeBareOptionTokens(cmd, tokens, model);
+            normalizeBareOptionTokens(cmd, tokens, model, converters);
         }
 
-        List<String> positionals = parseOptions(model, cmd, tokens, converters, config, false, preParsedFields);
+        List<String> positionals = parseOptions(model, cmd, tokens, converters, config, false,
+                preParsedFields, preDefaultedFields);
 
         // Bind positionals based on index/arity
         bindPositionals(cmd, positionals, model.parameters, converters);
@@ -714,7 +1016,8 @@ public final class FemtoCli {
     private static List<String> parseOptions(CommandModel model, Object cmd, Deque<String> tokens,
                                              Map<Class<?>, TypeConverter<?>> converters,
                                              CommandConfig config, boolean stopAtNonOption,
-                                             Set<Field> preParsedFields) throws Exception {
+                                             Set<Field> preParsedFields,
+                                             Set<Field> preDefaultedFields) throws Exception {
         Set<Field> seenFields = new HashSet<>(preParsedFields);
         Set<Field> seenFieldsWithoutValue = new HashSet<>();
         Map<Field, List<String>> multiValueFields = new HashMap<>();
@@ -730,11 +1033,19 @@ public final class FemtoCli {
             boolean standardHelpEnabled = config.effectiveMixinStandardHelpOptions(
                     cmd instanceof SubcommandMethodWrapper w ? w.methodCommand()
                             : cmd.getClass().getAnnotation(Command.class));
-            if (acceptOptions && standardHelpEnabled && ("--help".equals(token) || "-h".equals(token))) {
+            if (acceptOptions && standardHelpEnabled && ("--help".equals(token) || "-h".equals(token) || "--help=true".equals(token))) {
+                applyMultiValueFields(model, multiValueFields, converters, preParsedFields);
+                if (!positionals.isEmpty() && !model.parameters.isEmpty()) {
+                    bindPositionals(cmd, positionals, model.parameters, converters);
+                }
                 if (stopAtNonOption) tokens.removeFirst();
                 throw UsageEx.help(cmd);
             }
-            if (acceptOptions && standardHelpEnabled && ("--version".equals(token) || "-V".equals(token))) {
+            if (acceptOptions && standardHelpEnabled && ("--version".equals(token) || "-V".equals(token) || "--version=true".equals(token))) {
+                applyMultiValueFields(model, multiValueFields, converters, preParsedFields);
+                if (!positionals.isEmpty() && !model.parameters.isEmpty()) {
+                    bindPositionals(cmd, positionals, model.parameters, converters);
+                }
                 if (stopAtNonOption) tokens.removeFirst();
                 throw UsageEx.version();
             }
@@ -763,17 +1074,20 @@ public final class FemtoCli {
         model.userProvidedFields = new HashSet<>(seenFields);
 
         // Apply default values for unseen options
-        applyDefaultValues(model, seenFields, seenFieldsWithoutValue, converters);
+        applyDefaultValues(model, seenFields, seenFieldsWithoutValue, converters, preDefaultedFields);
 
-        // Store seenFields on model for later required-option validation
+        // Already-applied defaults satisfy requiredness without becoming user-provided fields.
+        seenFields.addAll(preDefaultedFields);
         model.seenFields = seenFields;
 
         return positionals;
     }
 
     private static Object invokeConverterMethod(String spec, Object cmd, String raw, Class<?> targetType, Object methodTarget) throws Exception {
-        Class<?> fallbackClass = (methodTarget != null && methodTarget != cmd) ? methodTarget.getClass() : null;
-        Method m = resolveMethod(spec, cmd != null ? cmd.getClass() : null, fallbackClass);
+        Class<?> commandClass = cmd != null ? cmd.getClass() : null;
+        Class<?> primaryClass = methodTarget != null && methodTarget != cmd ? methodTarget.getClass() : commandClass;
+        Class<?> fallbackClass = primaryClass != commandClass ? commandClass : null;
+        Method m = resolveMethod(spec, primaryClass, fallbackClass);
         if (m.getParameterCount() != 1 || m.getParameterTypes()[0] != String.class) {
             throw new IllegalStateException("Converter method must take a single String argument: " + spec);
         }
@@ -785,7 +1099,13 @@ public final class FemtoCli {
             receiver = methodTarget;
         }
         Object result = invokeResolvedMethod(m, receiver, "Converter", spec, raw);
-        if (result == null) return null;
+        if (result == null) {
+            // a void method or a null result for a primitive target can never be assigned
+            if (m.getReturnType() == void.class || targetType.isPrimitive()) {
+                throw new IllegalStateException("Converter result type mismatch: " + spec);
+            }
+            return null;
+        }
         if (targetType.isInstance(result)
             || (targetType == int.class && result.getClass() == Integer.class)
             || (targetType == long.class && result.getClass() == Long.class)
@@ -805,7 +1125,26 @@ public final class FemtoCli {
             throw new IllegalStateException(kind + " method requires a command instance: " + spec);
         }
         m.setAccessible(true);
-        return m.invoke(receiver, arg);
+        try {
+            return m.invoke(receiver, arg);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof Error error) throw error;
+            if (cause instanceof IllegalArgumentException || cause instanceof VerifierException) throw (RuntimeException) cause;
+            if (cause != null) throw new ExecutionFailure(cause);
+            throw e;
+        }
+    }
+
+    /** Calls extension code: invalid input is signalled by IllegalArgumentException/VerifierException, anything else is an execution failure. */
+    private static <T> T callExtension(java.util.concurrent.Callable<T> call) {
+        try {
+            return call.call();
+        } catch (IllegalArgumentException | VerifierException | ExecutionFailure e) {
+            throw e;
+        } catch (Exception e) {
+            throw new ExecutionFailure(e);
+        }
     }
 
     private static void runVerifiers(Object cmdForErrors, Object value, Option opt, Parameters param, Object methodTarget) throws UsageEx {
@@ -822,7 +1161,7 @@ public final class FemtoCli {
                 throw new UsageEx(cmdForErrors, ve.getMessage());
             }
             throw new UsageEx(cmdForErrors, cause != null ? cause.getMessage() : ite.getMessage());
-        } catch (IllegalStateException e) {
+        } catch (IllegalStateException | ExecutionFailure e) {
             throw e;
         } catch (Exception e) {
             throw new UsageEx(cmdForErrors, e.getMessage());
@@ -834,13 +1173,20 @@ public final class FemtoCli {
                                     String verifierMethod, Object methodTarget) throws Exception {
         if (verifierClass != null && verifierClass != Verifier.NullVerifier.class) {
             //noinspection unchecked
-            verifierClass.getDeclaredConstructor().newInstance().verify(value);
+            var verifier = newConverterOrVerifier(verifierClass);
+            callExtension(() -> { verifier.verify(value); return null; });
         }
         if (!verifierMethod.isBlank()) {
-            Class<?> fallbackClass = (methodTarget != null && methodTarget != cmdForErrors) ? methodTarget.getClass() : null;
-            Method m = resolveMethod(verifierMethod, cmdForErrors != null ? cmdForErrors.getClass() : null, fallbackClass);
+            Class<?> commandClass = cmdForErrors != null ? cmdForErrors.getClass() : null;
+            Class<?> primaryClass = methodTarget != null && methodTarget != cmdForErrors
+                    ? methodTarget.getClass() : commandClass;
+            Class<?> fallbackClass = primaryClass != commandClass ? commandClass : null;
+            Method m = resolveMethod(verifierMethod, primaryClass, fallbackClass, value != null ? value.getClass() : null);
             if (m.getParameterCount() != 1) {
                 throw new IllegalStateException("Verifier method must take a single argument: " + verifierMethod);
+            }
+            if (m.getReturnType() != void.class) {
+                throw new IllegalStateException("Verifier method must return void: " + verifierMethod);
             }
             // Determine correct receiver for mixin methods
             Object receiver = cmdForErrors;
@@ -873,6 +1219,11 @@ public final class FemtoCli {
                     if (!entry.getValue().opt.hidden()) {
                         visibleOptions.add(entry.getKey());
                     }
+                }
+                Command ann = cmd instanceof SubcommandMethodWrapper w ? w.methodCommand()
+                        : cmd.getClass().getAnnotation(Command.class);
+                if (config.effectiveMixinStandardHelpOptions(ann)) {
+                    visibleOptions.addAll(Set.of("-h", "--help", "-V", "--version"));
                 }
                 String suggestion = findSimilarOption(name, visibleOptions);
                 if (suggestion != null) {
@@ -918,14 +1269,20 @@ public final class FemtoCli {
                     seenFieldsWithoutValue.remove(optMeta.field);
                     return;
                 }
-                optMeta.field.set(optMeta.target, true);
+                convertVerifyAndSet(cmd, optMeta.target, optMeta.field, "true", opt, null, converters);
                 return;
             }
 
-            // Optional-value option
-            if (value == null && opt != null && "0..1".equals(opt.arity())) {
-                seenFieldsWithoutValue.add(optMeta.field);
-                return;
+            // Optional-value occurrence; containers create an empty occurrence so they become [].
+            if (value == null && opt != null && !opt.arity().isEmpty()) {
+                int[] arity = parseRange(opt.arity());
+                if (arity[0] == 0) {
+                    if (type.isArray() || List.class.isAssignableFrom(type)) {
+                        multiValueFields.computeIfAbsent(optMeta.field, k -> new ArrayList<>());
+                    }
+                    seenFieldsWithoutValue.add(optMeta.field);
+                    return;
+                }
             }
 
             // Otherwise a value is required
@@ -933,20 +1290,41 @@ public final class FemtoCli {
                 if (tokens.isEmpty()) {
                     throw new UsageEx(cmd, "Missing value for option: " + name);
                 }
+                String candidate = tokens.peekFirst();
+                int candidateEq = candidate.indexOf('=');
+                String candidateName = candidateEq >= 0 ? candidate.substring(0, candidateEq) : candidate;
+                Command ann = cmd instanceof SubcommandMethodWrapper w ? w.methodCommand()
+                        : cmd.getClass().getAnnotation(Command.class);
+                boolean standardHelpEnabled = config.effectiveMixinStandardHelpOptions(ann);
+                boolean builtInFlag = standardHelpEnabled && ("--help".equals(candidateName)
+                        || "-h".equals(candidateName) || "--version".equals(candidateName) || "-V".equals(candidateName));
+                if ("--".equals(candidate) || model.optionsByName.containsKey(candidateName) || builtInFlag) {
+                    throw new UsageEx(cmd, "Missing value for option: " + name);
+                }
                 value = tokens.removeFirst();
             }
         }
 
         if (type.isArray() || List.class.isAssignableFrom(type)) {
-            // Handle multi-value options
-            List<String> values = multiValueFields.computeIfAbsent(optMeta.field, k -> new ArrayList<>());
+            // Validate each occurrence independently; repeated occurrences do not share a maximum.
+            List<String> occurrenceValues = new ArrayList<>();
             String delimiter = opt != null ? opt.split() : "";
             if (!delimiter.isEmpty()) {
                 // Use Pattern.quote() to treat delimiter as literal string, not regex pattern
-                for (String part : value.split(java.util.regex.Pattern.quote(delimiter), -1)) values.add(part);
+                occurrenceValues.addAll(List.of(value.split(java.util.regex.Pattern.quote(delimiter), -1)));
             } else {
-                values.add(value);
+                occurrenceValues.add(value);
             }
+            if (opt != null && !opt.arity().isEmpty()) {
+                int[] arity = parseRange(opt.arity());
+                int maximum = arity[1] < 0 ? Integer.MAX_VALUE : arity[1];
+                if (occurrenceValues.size() < arity[0] || occurrenceValues.size() > maximum) {
+                    throw new UsageEx(cmd, "Option " + name + " requires " + opt.arity()
+                            + " value(s) per occurrence, got " + occurrenceValues.size());
+                }
+            }
+            multiValueFields.computeIfAbsent(optMeta.field, k -> new ArrayList<>()).addAll(occurrenceValues);
+            seenFieldsWithoutValue.remove(optMeta.field);
         } else {
             convertVerifyAndSet(cmd, optMeta.target, optMeta.field, value, opt, null, converters);
             seenFieldsWithoutValue.remove(optMeta.field);
@@ -967,13 +1345,14 @@ public final class FemtoCli {
             Class<?> type = field.getType();
 
             if (type.isArray()) {
-                Object converted = convertToArray(values, type.getComponentType(), field.getName(), opt, null, converters, model.cmd, target);
+                Class<?> componentType = resolveArrayComponentType(field, target.getClass());
+                Object converted = convertToArray(values, componentType, field.getName(), opt, null, converters, model.cmd, target);
                 if (preParsedFields.contains(field)) {
                     Object existing = field.get(target);
                     if (existing != null) {
                         int existingLength = Array.getLength(existing);
                         int appendedLength = Array.getLength(converted);
-                        Object merged = Array.newInstance(type.getComponentType(), existingLength + appendedLength);
+                        Object merged = Array.newInstance(componentType, existingLength + appendedLength);
                         System.arraycopy(existing, 0, merged, 0, existingLength);
                         System.arraycopy(converted, 0, merged, existingLength, appendedLength);
                         converted = merged;
@@ -981,7 +1360,7 @@ public final class FemtoCli {
                 }
                 field.set(target, converted);
             } else {
-                List<Object> converted = convertToList(values, resolveListElementType(field), field.getName(), opt, null, converters, model.cmd, target);
+                List<Object> converted = convertToList(values, resolveListElementType(field, target.getClass()), field.getName(), opt, null, converters, model.cmd, target);
                 if (preParsedFields.contains(field)) {
                     Object existing = field.get(target);
                     if (existing != null) {
@@ -991,7 +1370,7 @@ public final class FemtoCli {
                         converted = merged;
                     }
                 }
-                field.set(target, converted);
+                field.set(target, listForField(field, converted));
             }
         }
     }
@@ -1020,12 +1399,69 @@ public final class FemtoCli {
         return list;
     }
 
-    private static Class<?> resolveListElementType(Field field) {
-        Type genericType = field.getGenericType();
-        if (genericType instanceof ParameterizedType parameterizedType) {
+    @SuppressWarnings("unchecked")
+    private static List<Object> listForField(Field field, List<Object> values) throws ReflectiveOperationException {
+        if (field.getType().isInstance(values)) return values;
+        var constructor = field.getType().getDeclaredConstructor();
+        constructor.setAccessible(true);
+        List<Object> result = (List<Object>) constructor.newInstance();
+        result.addAll(values);
+        return result;
+    }
+
+    /** Resolves the type variables of {@code declaring} as bound by the concrete class hierarchy of {@code concreteType}. */
+    private static Map<TypeVariable<?>, Type> resolveTypeVariables(Class<?> concreteType, Class<?> declaring) {
+        Map<TypeVariable<?>, Type> bindings = new HashMap<>();
+        Class<?> current = concreteType;
+        while (current != null && current != declaring) {
+            Type genericParent = current.getGenericSuperclass();
+            if (genericParent instanceof ParameterizedType parentType
+                    && parentType.getRawType() instanceof Class<?> parentClass) {
+                TypeVariable<?>[] variables = parentClass.getTypeParameters();
+                Type[] values = parentType.getActualTypeArguments();
+                for (int i = 0; i < variables.length; i++) {
+                    Type value = values[i];
+                    while (value instanceof TypeVariable<?> variable && bindings.containsKey(variable)) {
+                        value = bindings.get(variable);
+                    }
+                    bindings.put(variables[i], value);
+                }
+                current = parentClass;
+            } else {
+                current = current.getSuperclass();
+            }
+        }
+        return bindings;
+    }
+
+    private static Class<?> resolveArrayComponentType(Field field, Class<?> concreteType) {
+        Type component = field.getGenericType() instanceof GenericArrayType genericArray
+                ? genericArray.getGenericComponentType() : field.getType().getComponentType();
+        Map<TypeVariable<?>, Type> bindings = resolveTypeVariables(concreteType, field.getDeclaringClass());
+        while (component instanceof TypeVariable<?> variable && bindings.containsKey(variable)) {
+            component = bindings.get(variable);
+        }
+        return component instanceof Class<?> componentClass ? componentClass : field.getType().getComponentType();
+    }
+
+    private static Class<?> resolveListElementType(Field field, Class<?> concreteType) {
+        if (field.getGenericType() instanceof ParameterizedType parameterizedType) {
             Type[] typeArguments = parameterizedType.getActualTypeArguments();
-            if (typeArguments.length == 1 && typeArguments[0] instanceof Class<?> elementType) {
-                return elementType;
+            if (typeArguments.length == 1) {
+                Type elementType = typeArguments[0];
+                Map<TypeVariable<?>, Type> bindings = resolveTypeVariables(concreteType, field.getDeclaringClass());
+                while (elementType instanceof TypeVariable<?> variable && bindings.containsKey(variable)) {
+                    elementType = bindings.get(variable);
+                }
+                if (elementType instanceof java.lang.reflect.WildcardType wildcard
+                        && wildcard.getLowerBounds().length == 0
+                        && wildcard.getUpperBounds().length == 1) {
+                    elementType = wildcard.getUpperBounds()[0];
+                    while (elementType instanceof TypeVariable<?> variable && bindings.containsKey(variable)) {
+                        elementType = bindings.get(variable);
+                    }
+                }
+                if (elementType instanceof Class<?> elementClass) return elementClass;
             }
         }
         return String.class;
@@ -1034,12 +1470,16 @@ public final class FemtoCli {
     private static void applyDefaultValues(CommandModel model,
                                            Set<Field> seenFields,
                                            Set<Field> seenFieldsWithoutValue,
-                                           Map<Class<?>, TypeConverter<?>> converters) throws Exception {
+                                           Map<Class<?>, TypeConverter<?>> converters,
+                                           Set<Field> preDefaultedFields) throws Exception {
+        model.defaultedFields = new HashSet<>(preDefaultedFields);
         for (OptionMeta optMeta : model.options) {
             Field field = optMeta.field;
             Option opt = optMeta.opt;
 
-            boolean shouldApply = !opt.defaultValue().equals(NO_DEFAULT_VALUE) && (!seenFields.contains(field) || seenFieldsWithoutValue.contains(field));
+            boolean shouldApply = !preDefaultedFields.contains(field)
+                    && !opt.defaultValue().equals(NO_DEFAULT_VALUE)
+                    && (!seenFields.contains(field) || seenFieldsWithoutValue.contains(field));
 
             if (shouldApply) {
                 Class<?> type = field.getType();
@@ -1049,12 +1489,12 @@ public final class FemtoCli {
                     String splitDelim = opt != null ? opt.split() : "";
                     // Use Pattern.quote() to treat delimiter as literal string, not regex pattern  
                     List<String> splitValues = splitDelim.isEmpty() ? List.of(defaultValue) : List.of(defaultValue.split(java.util.regex.Pattern.quote(splitDelim), -1));
-                    converted = convertToArray(splitValues, type.getComponentType(), field.getName(), opt, null, converters, model.cmd, optMeta.target);
+                    converted = convertToArray(splitValues, resolveArrayComponentType(field, optMeta.target.getClass()), field.getName(), opt, null, converters, model.cmd, optMeta.target);
                 } else if (List.class.isAssignableFrom(type)) {
                     String splitDelim2 = opt != null ? opt.split() : "";
                     // Use Pattern.quote() to treat delimiter as literal string, not regex pattern
                     List<String> splitValues2 = splitDelim2.isEmpty() ? List.of(defaultValue) : List.of(defaultValue.split(java.util.regex.Pattern.quote(splitDelim2), -1));
-                    converted = convertToList(splitValues2, resolveListElementType(field), field.getName(), opt, null, converters, model.cmd, optMeta.target);
+                    converted = listForField(field, convertToList(splitValues2, resolveListElementType(field, optMeta.target.getClass()), field.getName(), opt, null, converters, model.cmd, optMeta.target));
                 } else {
                     converted = convert(defaultValue, type, field.getName(), opt, null, converters, model.cmd, optMeta.target);
                 }
@@ -1065,6 +1505,7 @@ public final class FemtoCli {
                 }
                 optMeta.field.set(optMeta.target, converted);
                 seenFields.add(field);
+                model.defaultedFields.add(field);
             }
         }
     }
@@ -1155,6 +1596,7 @@ public final class FemtoCli {
         final Parameters param;
         final int[] indexRange;
         final int[] arityRange;
+        final boolean explicitIndexRange;
 
         ParamInfo(Field field, Object target, Parameters param, int[] indexRange, int[] arityRange) {
             this.field = field;
@@ -1162,6 +1604,7 @@ public final class FemtoCli {
             this.param = param;
             this.indexRange = indexRange;
             this.arityRange = arityRange;
+            this.explicitIndexRange = param.index().contains("..");
         }
     }
 
@@ -1215,8 +1658,9 @@ public final class FemtoCli {
                 // For varargs fields, a single index like "0" means "start from 0, consume all"
                 // (only an explicit range like "0..2" limits the end).
                 int endBound;
-                boolean singleIndex = paramInfo.indexRange[0] == paramInfo.indexRange[1];
-                if (paramInfo.indexRange[1] < 0 || singleIndex) {
+                boolean implicitSingleIndex = !paramInfo.explicitIndexRange
+                        && paramInfo.indexRange[0] == paramInfo.indexRange[1];
+                if (paramInfo.indexRange[1] < 0 || implicitSingleIndex) {
                     endBound = positionals.size(); // unbounded → consume to end
                 } else {
                     endBound = Math.min(paramInfo.indexRange[1] + 1, positionals.size());
@@ -1232,16 +1676,19 @@ public final class FemtoCli {
                 if (values.size() < arity[0]) {
                     throw new UsageEx(cmd, "Missing required parameter: " + positionalLabel(paramInfo));
                 }
+                if (values.isEmpty() && !param.defaultValue().equals(NO_DEFAULT_VALUE)) {
+                    values = List.of(param.defaultValue());
+                }
 
                 Object target = paramInfo.target;
                 if (field.getType().isArray()) {
-                    field.set(target, convertToArray(values, field.getType().getComponentType(), field.getName(), null, paramInfo.param, converters, cmd, target));
+                    field.set(target, convertToArray(values, resolveArrayComponentType(field, target.getClass()), field.getName(), null, paramInfo.param, converters, cmd, target));
                 } else if (List.class.isAssignableFrom(field.getType())) {
-                    field.set(target, convertToList(values, resolveListElementType(field), field.getName(), null, paramInfo.param, converters, cmd, target));
+                    field.set(target, listForField(field, convertToList(values, resolveListElementType(field, target.getClass()), field.getName(), null, paramInfo.param, converters, cmd, target)));
                 } else if (!values.isEmpty()) {
                     convertVerifyAndSet(cmd, target, field, values.get(0), null, paramInfo.param, converters);
                 }
-                for (int i = actualStart; i < actualStart + values.size(); i++) consumed[i] = true;
+                for (int i = actualStart; i < actualStart + values.size() && i < consumed.length; i++) consumed[i] = true;
             } else {
                 // Validate: scalar fields can only accept a single value (arity max must be 1)
                 if (arity[1] > 1) {
@@ -1316,9 +1763,20 @@ public final class FemtoCli {
         }
         String s = raw.trim();
         int i = 0;
-        for (; i < s.length(); i++) {
+        while (i < s.length()) {
             char c = s.charAt(i);
+            if (c == 'e' || c == 'E') {
+                int end = i + 1;
+                if (end < s.length() && (s.charAt(end) == '+' || s.charAt(end) == '-')) end++;
+                int digits = end;
+                while (end < s.length() && Character.isDigit(s.charAt(end))) end++;
+                if (end > digits) {
+                    i = end;
+                    continue;
+                }
+            }
             if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == 'µ') break;
+            i++;
         }
 
         String num = s.substring(0, i).trim();
@@ -1348,18 +1806,11 @@ public final class FemtoCli {
                 long nanos = Math.multiplyExact(intValue, nanosPerUnit);
                 return Duration.ofNanos(nanos);
             }
-            double value = Double.parseDouble(num);
-            // Check for overflow before conversion
-            if (Double.isInfinite(value) || Double.isNaN(value)) {
-                throw new IllegalArgumentException("Invalid duration value: " + num);
-            }
-            double nanoValue = value * nanosPerUnit;
-            // Check if result would overflow Long
-            if (nanoValue > Long.MAX_VALUE || nanoValue < Long.MIN_VALUE) {
-                throw new IllegalArgumentException(
-                    "Duration value too large (overflow): " + raw);
-            }
-            return Duration.ofNanos(Math.round(nanoValue));
+            // Exact decimal arithmetic: 2500.01h must be exactly 9_000_036 s, not off by a double rounding error
+            java.math.BigDecimal nanos = new java.math.BigDecimal(num)
+                    .multiply(java.math.BigDecimal.valueOf(nanosPerUnit))
+                    .setScale(0, java.math.RoundingMode.HALF_UP);
+            return Duration.ofNanos(nanos.longValueExact());
         } catch (ArithmeticException e) {
             throw new IllegalArgumentException("Duration value too large (overflow): " + raw, e);
         } catch (NumberFormatException e) {
@@ -1377,21 +1828,42 @@ public final class FemtoCli {
      */
     private static int invoke(Object cmd) throws Exception {
         if (cmd instanceof Callable<?> callable) {
-            Object result = callable.call();
+            Object result;
+            try {
+                result = callable.call();
+            } catch (ExecutionFailure e) {
+                throw e;
+            } catch (Exception e) {
+                // the wrapper reports its own configuration errors (and maps application failures itself)
+                if (cmd instanceof SubcommandMethodWrapper
+                        && (e instanceof IllegalStateException || e instanceof IllegalArgumentException)) throw e;
+                throw new ExecutionFailure(e);
+            }
             if (result instanceof Integer i) return i;
             if (result == null) return 0;
             throw new IllegalStateException(
                 "Command " + cmd.getClass().getName() + ".call() must return Integer, got " + result.getClass().getName());
         }
         if (cmd instanceof Runnable runnable) {
-            runnable.run();
+            try {
+                runnable.run();
+            } catch (Exception e) {
+                throw new ExecutionFailure(e);
+            }
             return 0;
         }
         throw new IllegalStateException("Command must implement Runnable or Callable<Integer>");
     }
 
     public static boolean hasSubcommands(Class<?> cmdClass) {
-        Command ann = cmdClass.getAnnotation(Command.class);
+        return hasSubcommands(cmdClass, cmdClass.getAnnotation(Command.class));
+    }
+
+    static boolean hasSubcommands(Object cmd) {
+        return hasSubcommands(cmd.getClass(), commandAnnotation(cmd));
+    }
+
+    private static boolean hasSubcommands(Class<?> cmdClass, Command ann) {
         if (ann != null) {
             for (Class<?> sub : ann.subcommands()) {
                 if (!isCommandRemoved(sub)) return true;
@@ -1422,7 +1894,7 @@ public final class FemtoCli {
             if (tok.startsWith("-")) break;
             String normalized = agentMode && tok.length() > 1 && tok.startsWith("'") && tok.endsWith("'")
                     ? tok.substring(1, tok.length() - 1) : tok;
-            if (findSubcommand(cmd.getClass(), normalized) != null) break;
+            if (findSubcommand(cmd, normalized) != null) break;
             if (findSubcommandMethod(cmd.getClass(), normalized) != null) break;
             if ("help".equals(normalized) || "version".equals(normalized)) break;
             tokens.removeFirst();
@@ -1431,8 +1903,30 @@ public final class FemtoCli {
         return consumed;
     }
 
-    private static Class<?> findSubcommand(Class<?> cmdClass, String name) {
+    private static void validateUniqueSubcommandNames(Class<?> cmdClass) {
+        Set<String> names = new HashSet<>();
         Command ann = cmdClass.getAnnotation(Command.class);
+        if (ann != null) {
+            for (Class<?> sub : ann.subcommands()) {
+                if (isCommandRemoved(sub)) continue;
+                Command subAnn = sub.getAnnotation(Command.class);
+                if (subAnn != null && !names.add(subAnn.name())) {
+                    throw new IllegalArgumentException("Duplicate subcommand name '" + subAnn.name()
+                            + "' on " + cmdClass.getName());
+                }
+            }
+        }
+        for (Method method : collectSubcommandMethods(cmdClass)) {
+            Command subAnn = method.getAnnotation(Command.class);
+            if (subAnn != null && !names.add(subAnn.name())) {
+                throw new IllegalArgumentException("Duplicate subcommand name '" + subAnn.name()
+                        + "' on " + cmdClass.getName());
+            }
+        }
+    }
+
+    private static Class<?> findSubcommand(Object cmd, String name) {
+        Command ann = commandAnnotation(cmd);
         if (ann == null) return null;
         for (Class<?> sub : ann.subcommands()) {
             if (isCommandRemoved(sub)) continue;
@@ -1470,6 +1964,11 @@ public final class FemtoCli {
                 }
             }
         }
+        for (Method m : cmdClass.getMethods()) {
+            if (!m.isDefault() || m.isBridge() || m.isSynthetic()) continue;
+            if (!seenSignatures.add(methodSignature(m))) continue;
+            if (m.getAnnotation(Command.class) != null) methods.add(m);
+        }
 
         return methods;
     }
@@ -1493,11 +1992,13 @@ public final class FemtoCli {
     }
 
     private static final class UsageContext {
+        final Object command;
         final List<String> commandPath;
         final CommandConfig commandConfig;
         final boolean agentMode;
 
-        UsageContext(List<String> commandPath, CommandConfig commandConfig, boolean agentMode) {
+        UsageContext(Object command, List<String> commandPath, CommandConfig commandConfig, boolean agentMode) {
+            this.command = command;
             this.commandPath = commandPath;
             this.commandConfig = commandConfig;
             this.agentMode = agentMode;
@@ -1507,6 +2008,16 @@ public final class FemtoCli {
     private static final ThreadLocal<UsageContext> USAGE_CONTEXT = new ThreadLocal<>();
 
     static final ThreadLocal<Set<Class<?>>> REMOVED_COMMANDS = new ThreadLocal<>();
+    private static final ThreadLocal<Map<Class<?>, TypeConverter<?>>> REGISTERED_CONVERTERS = new ThreadLocal<>();
+
+    static boolean optionTakesValue(OptionMeta option) {
+        Class<?> type = option.field.getType();
+        if (!isBooleanType(type)) return true;
+        if (!option.opt.converterMethod().isBlank()
+                || option.opt.converter() != TypeConverter.NullTypeConverter.class) return true;
+        Map<Class<?>, TypeConverter<?>> converters = REGISTERED_CONVERTERS.get();
+        return converters != null && converters.containsKey(type);
+    }
 
     /** Returns the current set of removed command classes (never null). */
     static boolean isCommandRemoved(Class<?> commandClass) {
@@ -1514,10 +2025,16 @@ public final class FemtoCli {
         return removed != null && removed.contains(commandClass);
     }
 
-    private static void setUsageCtx(List<String> commandPath, CommandConfig commandConfig, boolean agentMode) {
-        USAGE_CONTEXT.set(new UsageContext(List.copyOf(commandPath), commandConfig, agentMode));
+    private static void setUsageCtx(Object cmd, List<String> commandPath, CommandConfig commandConfig, boolean agentMode) {
+        USAGE_CONTEXT.set(new UsageContext(cmd, List.copyOf(commandPath), commandConfig, agentMode));
     }
 
+
+    private static <T> T newConverterOrVerifier(Class<T> type) throws ReflectiveOperationException {
+        var constructor = type.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        return constructor.newInstance();
+    }
 
     private static Object convert(String value,
                                   Class<?> type,
@@ -1540,35 +2057,38 @@ public final class FemtoCli {
 
             // 1) Per-option converter class
             if (opt != null && opt.converter() != TypeConverter.NullTypeConverter.class) {
-                TypeConverter<?> perOpt = opt.converter().getDeclaredConstructor().newInstance();
-                return perOpt.convert(value);
+                TypeConverter<?> perOpt = newConverterOrVerifier(opt.converter());
+                return callExtension(() -> perOpt.convert(value));
             }
 
             // 1b) Per-parameter converter class
             if (param != null && param.converter() != TypeConverter.NullTypeConverter.class) {
-                TypeConverter<?> perParam = param.converter().getDeclaredConstructor().newInstance();
-                return perParam.convert(value);
+                TypeConverter<?> perParam = newConverterOrVerifier(param.converter());
+                return callExtension(() -> perParam.convert(value));
             }
 
             // 2) Custom or built-in converter
             TypeConverter<?> tc = converters.get(type);
             if (tc == null) tc = BUILTIN_CONVERTERS.get(type);
-            if (tc != null) return tc.convert(value);
+            if (tc != null) { TypeConverter<?> custom = tc; return callExtension(() -> custom.convert(value)); }
 
             // Enums (case-insensitive)
             if (type.isEnum()) {
                 @SuppressWarnings({"rawtypes", "unchecked"})
                 Class<? extends Enum> e = (Class<? extends Enum>) type;
+                Enum<?> caseInsensitiveMatch = null;
                 for (Enum<?> c : e.getEnumConstants()) {
-                    if (c.name().equalsIgnoreCase(value)) {
-                        return c;
+                    if (c.name().equals(value)) return c;
+                    if (caseInsensitiveMatch == null && c.name().equalsIgnoreCase(value)) {
+                        caseInsensitiveMatch = c;
                     }
                 }
+                if (caseInsensitiveMatch != null) return caseInsensitiveMatch;
                 throw new IllegalArgumentException("'" + value + "' is not a valid value");
             }
 
             throw new UsageEx(cmdForErrors, "Unsupported field type: " + type.getName());
-        } catch (UsageEx | IllegalStateException e) {
+        } catch (UsageEx | IllegalStateException | ExecutionFailure e) {
             throw e;
         } catch (Exception e) {
             String displayName = preferredOptionName(opt);
@@ -1577,7 +2097,11 @@ public final class FemtoCli {
             } else if (opt == null) {
                 displayName = "<" + fieldName + ">";
             }
-            throw new UsageEx(cmdForErrors, "Invalid value for " + displayName + ": " + e.getMessage());
+            Throwable failure = e instanceof java.lang.reflect.InvocationTargetException ite && ite.getCause() != null
+                    ? ite.getCause() : e;
+            if (failure instanceof Error error) throw error;
+            String reason = failure.getMessage() != null ? failure.getMessage() : failure.toString();
+            throw new UsageEx(cmdForErrors, "Invalid value for " + displayName + ": " + reason);
         }
     }
 
@@ -1592,7 +2116,11 @@ public final class FemtoCli {
 
         if (showDescriptions) {
             try {
-                descMethod = type.getDeclaredMethod("getDescription");
+                try {
+                    descMethod = type.getDeclaredMethod("getDescription");
+                } catch (NoSuchMethodException ignored) {
+                    descMethod = type.getMethod("getDescription");
+                }
                 descMethod.setAccessible(true);
                 if (!String.class.isAssignableFrom(descMethod.getReturnType())) {
                     throw new IllegalStateException("Enum " + type.getName() +
@@ -1615,7 +2143,7 @@ public final class FemtoCli {
                     throw new RuntimeException("Failed to invoke getDescription() on " + c, e);
                 }
             } else {
-                sj.append(c);
+                sj.append(((Enum<?>) c).name());
             }
         }
         return sj.toString();
@@ -1623,7 +2151,7 @@ public final class FemtoCli {
 
 
     /**
-     * Injects a {@link Spec} instance into any unset {@code Spec}-typed field on the
+     * Injects a fresh {@link Spec} instance into every non-static {@code Spec}-typed field on the
      * command object and its {@code @Mixin} instances.
      */
     private static void injectSpec(CommandModel model,
@@ -1632,11 +2160,10 @@ public final class FemtoCli {
                                    List<Object> commandChain, boolean agentMode) throws Exception {
         Spec spec = new Spec(model.cmd, out, err, commandPath, commandConfig, commandChain, agentMode);
         for (Field f : allFields(model.cmd.getClass())) {
-            if (Spec.class.isAssignableFrom(f.getType())) {
+            if (Spec.class.isAssignableFrom(f.getType())
+                    && !java.lang.reflect.Modifier.isStatic(f.getModifiers())) {
                 f.setAccessible(true);
-                if (f.get(model.cmd) == null) {
-                    f.set(model.cmd, spec);
-                }
+                f.set(model.cmd, spec);
             }
         }
         // Also inject Spec into @Mixin instances
@@ -1646,11 +2173,10 @@ public final class FemtoCli {
                 Object mixin = mf.get(model.cmd);
                 if (mixin != null) {
                     for (Field sf : allFields(mixin.getClass())) {
-                        if (Spec.class.isAssignableFrom(sf.getType())) {
+                        if (Spec.class.isAssignableFrom(sf.getType())
+                                && !java.lang.reflect.Modifier.isStatic(sf.getModifiers())) {
                             sf.setAccessible(true);
-                            if (sf.get(mixin) == null) {
-                                sf.set(mixin, spec);
-                            }
+                            sf.set(mixin, spec);
                         }
                     }
                 }
@@ -1659,6 +2185,11 @@ public final class FemtoCli {
     }
 
     private static Method resolveMethod(String spec, Class<?> defaultClass, Class<?> fallbackClass) throws ClassNotFoundException, NoSuchMethodException {
+        return resolveMethod(spec, defaultClass, fallbackClass, null);
+    }
+
+    private static Method resolveMethod(String spec, Class<?> defaultClass, Class<?> fallbackClass,
+                                        Class<?> argumentType) throws ClassNotFoundException, NoSuchMethodException {
         int hash = spec.indexOf('#');
         String classPart = hash >= 0 ? spec.substring(0, hash) : null;
         String methodPart = hash >= 0 ? spec.substring(hash + 1) : spec;
@@ -1667,23 +2198,36 @@ public final class FemtoCli {
         if (classPart == null || classPart.isBlank()) {
             owner = Objects.requireNonNull(defaultClass, "No default class available for method: " + spec);
         } else {
-            owner = resolveClass(classPart, defaultClass);
+            try {
+                owner = resolveClass(classPart, defaultClass);
+            } catch (ClassNotFoundException e) {
+                if (fallbackClass == null) throw e;
+                owner = resolveClass(classPart, fallbackClass);
+            }
         }
 
-        // Collect all methods with the matching name (declared first, then inherited).
-        // Use a LinkedHashSet to preserve encounter order and deduplicate.
+        // Collect declared methods through superclasses so non-public inherited helpers remain visible.
         Set<Method> candidates = new LinkedHashSet<>();
-        for (Method m : owner.getDeclaredMethods()) {
-            if (m.getName().equals(methodPart)) candidates.add(m);
+        Set<String> coveredSignatures = new HashSet<>();
+        for (Class<?> c = owner; c != null && c != Object.class; c = c.getSuperclass()) {
+            // A method overridden by a more derived class is not a separate candidate.
+            Set<String> classSignatures = new HashSet<>();
+            for (Method m : c.getDeclaredMethods()) {
+                if (!m.getName().equals(methodPart) || m.isBridge() || m.isSynthetic()) continue;
+                String signature = methodSignature(m);
+                classSignatures.add(signature);
+                if (!coveredSignatures.contains(signature)) candidates.add(m);
+            }
+            coveredSignatures.addAll(classSignatures);
         }
         for (Method m : owner.getMethods()) {
-            if (m.getName().equals(methodPart)) candidates.add(m);
+            if (m.getName().equals(methodPart) && !m.isBridge() && !m.isSynthetic() && coveredSignatures.add(methodSignature(m))) candidates.add(m);
         }
 
         if (candidates.isEmpty()) {
             // If method not found on the primary class, try the fallback class (e.g., mixin class)
             if (fallbackClass != null && fallbackClass != owner) {
-                return resolveMethod(spec, fallbackClass, null);
+                return resolveMethod(spec, fallbackClass, null, argumentType);
             }
             throw new NoSuchMethodException("Cannot find method " + methodPart + " on " + owner.getName());
         }
@@ -1691,7 +2235,30 @@ public final class FemtoCli {
             return candidates.iterator().next();
         }
 
-        // Multiple overloads found — try to narrow down.
+        // Multiple overloads found — first prefer methods compatible with the converted value.
+        if (argumentType != null) {
+            List<Method> compatible = new ArrayList<>();
+            for (Method m : candidates) {
+                if (m.getParameterCount() == 1
+                        && boxed(m.getParameterTypes()[0]).isAssignableFrom(argumentType)) {
+                    compatible.add(m);
+                }
+            }
+            if (compatible.size() == 1) return compatible.get(0);
+            List<Method> mostSpecific = new ArrayList<>(compatible);
+            for (Method candidate : compatible) {
+                Class<?> candidateType = boxed(candidate.getParameterTypes()[0]);
+                for (Method other : compatible) {
+                    Class<?> otherType = boxed(other.getParameterTypes()[0]);
+                    if (candidateType != otherType && candidateType.isAssignableFrom(otherType)) {
+                        mostSpecific.remove(candidate);
+                        break;
+                    }
+                }
+            }
+            if (mostSpecific.size() == 1) return mostSpecific.get(0);
+        }
+
         // Converter methods must accept (String); verifier methods must accept exactly one arg.
         // Prefer the (String) overload since it satisfies both use-cases.
         List<Method> singleString = new ArrayList<>();
@@ -1728,17 +2295,32 @@ public final class FemtoCli {
         throw new IllegalStateException(sb.toString());
     }
 
+    private static Class<?> boxed(Class<?> type) {
+        if (!type.isPrimitive()) return type;
+        if (type == int.class) return Integer.class;
+        if (type == long.class) return Long.class;
+        if (type == double.class) return Double.class;
+        if (type == float.class) return Float.class;
+        if (type == boolean.class) return Boolean.class;
+        if (type == short.class) return Short.class;
+        if (type == byte.class) return Byte.class;
+        if (type == char.class) return Character.class;
+        return type;
+    }
+
     private static Class<?> resolveClass(String classPart, Class<?> defaultClass) throws ClassNotFoundException {
         if (defaultClass != null) {
+            ClassLoader loader = defaultClass.getClassLoader();
             for (Class<?> c = defaultClass; c != null; c = c.getEnclosingClass()) {
-                try { return Class.forName(c.getName() + "$" + classPart); }
+                try { return Class.forName(c.getName() + "$" + classPart, true, loader); }
                 catch (ClassNotFoundException ignored) {}
             }
             Package p = defaultClass.getPackage();
             if (p != null && !p.getName().isBlank()) {
-                try { return Class.forName(p.getName() + "." + classPart); }
+                try { return Class.forName(p.getName() + "." + classPart, true, loader); }
                 catch (ClassNotFoundException ignored) {}
             }
+            return Class.forName(classPart, true, loader);
         }
         return Class.forName(classPart);
     }
@@ -1749,12 +2331,35 @@ public final class FemtoCli {
                 || p.field.getType().isArray();
     }
 
-    /** Binds {@code positionals} only when the list is non-empty. */
+    /** Binds supplied positionals, or applies defaults without enforcing parent requiredness. */
     private static void maybeBindPositionals(Object cmd, List<String> positionals,
                                               CommandModel model,
                                               Map<Class<?>, TypeConverter<?>> converters) throws Exception {
         if (!positionals.isEmpty()) {
             bindPositionals(cmd, positionals, model.parameters, converters);
+            return;
+        }
+        // Required parent positionals intentionally do not block child selection, but omitted
+        // optional defaults (including containers) must still be visible to the selected child.
+        for (ParamInfo paramInfo : model.parameters) {
+            if (paramInfo.param.defaultValue().equals(NO_DEFAULT_VALUE)) continue;
+            boolean container = isVarargsParam(paramInfo);
+            int minimum = paramInfo.arityRange[0] == -2 ? (container ? 0 : 1) : paramInfo.arityRange[0];
+            if (minimum != 0) continue;
+            Field field = paramInfo.field;
+            Object target = paramInfo.target;
+            String defaultValue = paramInfo.param.defaultValue();
+            if (field.getType().isArray()) {
+                field.set(target, convertToArray(List.of(defaultValue), resolveArrayComponentType(field, target.getClass()),
+                        field.getName(), null, paramInfo.param, converters, cmd, target));
+            } else if (List.class.isAssignableFrom(field.getType())) {
+                List<Object> converted = convertToList(List.of(defaultValue), resolveListElementType(field, target.getClass()),
+                        field.getName(), null, paramInfo.param, converters, cmd, target);
+                converted = listForField(field, converted);
+                field.set(target, converted);
+            } else {
+                convertVerifyAndSet(cmd, target, field, defaultValue, null, paramInfo.param, converters);
+            }
         }
     }
 
@@ -1765,6 +2370,10 @@ public final class FemtoCli {
                                              String value, Option opt, Parameters param,
                                              Map<Class<?>, TypeConverter<?>> converters) throws Exception {
         Object converted = convert(value, field.getType(), field.getName(), opt, param, converters, cmdForErrors, target);
+        if (converted == null && field.getType().isPrimitive()) {
+            throw new IllegalStateException("Converter result type mismatch: null cannot be assigned to "
+                    + field.getType().getName() + " field " + field.getName());
+        }
         runVerifiers(cmdForErrors, converted, opt, param, target);
         field.set(target, converted);
     }
@@ -1773,7 +2382,7 @@ public final class FemtoCli {
      * If any argv token, when split on spaces, yields sub-tokens that are all recognized option
      * or subcommand names in {@code cmd}, returns the suggested comma-separated form; otherwise null.
      */
-    private static String buildMixedStyleHint(Object cmd, String[] argv) {
+    private static String buildMixedStyleHint(Object cmd, String[] argv, CommandConfig commandConfig) {
         if (cmd == null || argv == null || argv.length == 0) return null;
         Set<String> known = new HashSet<>();
         try {
@@ -1784,22 +2393,28 @@ public final class FemtoCli {
         } catch (Exception ignored) {
             return null;
         }
-        Command ann = cmd.getClass().getAnnotation(Command.class);
+        Command ann = commandAnnotation(cmd);
+        if (commandConfig.effectiveMixinStandardHelpOptions(ann)) {
+            known.addAll(Set.of("-h", "--help", "-V", "--version"));
+        }
         if (ann != null) {
             for (Class<?> sub : ann.subcommands()) {
+                if (isCommandRemoved(sub)) continue;
                 Command subAnn = sub.getAnnotation(Command.class);
                 if (subAnn != null) {
                     known.add(subAnn.name());
-                    // also collect the subcommand's own options
+                    // Collect the same metadata without executing application constructors.
                     try {
-                        Object subInst = sub.getDeclaredConstructor().newInstance();
-                        CommandModel subModel = CommandModel.of(subInst);
-                        for (var entry : subModel.optionsByName.entrySet()) {
-                            if (!entry.getValue().opt.hidden()) known.add(entry.getKey());
-                        }
-                    } catch (Exception ignored) {}
+                        known.addAll(CommandModel.visibleOptionNamesOf(sub));
+                    } catch (CommandModel.InvalidDeclarationException ignored) {
+                        // hints are best effort; the invalid declaration is reported when that command runs
+                    }
                 }
             }
+        }
+        for (Method method : collectSubcommandMethods(cmd.getClass())) {
+            Command methodCommand = method.getAnnotation(Command.class);
+            if (methodCommand != null) known.add(methodCommand.name());
         }
         if (known.isEmpty()) return null;
         List<String> suggestion = new ArrayList<>();
@@ -1812,13 +2427,20 @@ public final class FemtoCli {
                         .allMatch(known::contains);
                 if (allKnown) {
                     anyExpanded = true;
-                    suggestion.addAll(Arrays.asList(parts));
+                    for (String part : parts) suggestion.add(escapeAgentHintPart(part));
                     continue;
                 }
             }
             suggestion.add(token);
         }
         return anyExpanded ? String.join(",", suggestion) : null;
+    }
+
+    private static String escapeAgentHintPart(String part) {
+        int equals = part.indexOf('=');
+        String prefix = equals >= 0 ? part.substring(0, equals + 1) : "";
+        String value = equals >= 0 ? part.substring(equals + 1) : part;
+        return prefix + value.replace("\\", "\\\\").replace(",", "\\,").replace("=", "\\=");
     }
 
     private static String findSimilarOption(String invalid, Set<String> validOptions) {

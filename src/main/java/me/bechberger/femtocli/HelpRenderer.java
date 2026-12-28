@@ -4,10 +4,16 @@ import me.bechberger.femtocli.annotations.Command;
 import me.bechberger.femtocli.annotations.Option;
 
 import java.io.PrintStream;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.ParameterizedType;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import static me.bechberger.femtocli.FemtoCli.NO_DEFAULT_VALUE;
 
@@ -33,7 +39,7 @@ final class HelpRenderer {
         if (annotation == null && cmd instanceof SubcommandMethodWrapper wrapper) {
             annotation = wrapper.methodCommand();
         }
-        boolean hasSubcommands = FemtoCli.hasSubcommands(cmd.getClass());
+        boolean hasSubcommands = FemtoCli.hasSubcommands(cmd);
         boolean showStandardHelpOptions = commandConfig.effectiveMixinStandardHelpOptions(annotation);
 
         CommandModel model;
@@ -57,16 +63,16 @@ final class HelpRenderer {
 
         if (commandConfig.effectiveEmptyLineAfterUsage(annotation)) out.println();
 
-        if (!agentMode && annotation != null && annotation.description().length > 0) {
+        if (annotation != null && annotation.description().length > 0) {
             for (String line : annotation.description()) {
-                out.println(line);
+                for (String wrapped : wrapLines(line, MAX_LINE_WIDTH)) out.println(wrapped);
             }
         }
 
         if (commandConfig.effectiveEmptyLineAfterDescription(annotation)) out.println();
 
         renderParametersAndOptions(model.parameters, model.options, showStandardHelpOptions, commandConfig, annotation, out, agentMode);
-        renderSubcommands(cmd.getClass(), hasSubcommands, out);
+        renderSubcommands(cmd.getClass(), annotation, hasSubcommands, out);
 
         // inline renderFooter
         if (annotation != null) {
@@ -91,6 +97,7 @@ final class HelpRenderer {
                                        List<FemtoCli.OptionMeta> options, List<FemtoCli.ParamInfo> parameters, PrintStream out,
                                        boolean agentMode) {
         String sep = agentMode ? "," : " ";
+        Set<String> collisions = agentMode ? collidingAgentNames(options) : Set.of();
         List<String> parts = new ArrayList<>();
         parts.add(agentMode ? displayName : "Usage: " + displayName);
         if (showStandardHelpOptions) parts.add(agentMode ? "[hV]" : "[-hV]");
@@ -98,9 +105,9 @@ final class HelpRenderer {
         for (FemtoCli.OptionMeta opt : options) {
             if (opt.opt.hidden()) continue;
             String rawName = opt.opt.names()[opt.opt.names().length - 1];
-            String optName = agentMode ? stripLeadingDashes(rawName) : rawName;
-            boolean isBoolean = FemtoCli.isBooleanType(opt.field.getType());
-            if (!isBoolean) {
+            String optName = agentMode && !collisions.contains(stripLeadingDashes(rawName))
+                    ? stripLeadingDashes(rawName) : rawName;
+            if (FemtoCli.optionTakesValue(opt)) {
                 String token = optName + "=" + getOptionParamLabel(opt);
                 parts.add(opt.opt.required() ? token : "[" + token + "]");
             } else if (opt.opt.required()) {
@@ -125,12 +132,18 @@ final class HelpRenderer {
         String label = param.param.paramLabel().isEmpty()
                 ? "<" + param.field.getName() + ">"
                 : param.param.paramLabel();
-        boolean isVarargs = FemtoCli.isVarargsParam(param);
-        if (isVarargs) {
-            label = "[" + label + "...]";
-        } else if (param.param.arity().startsWith("0")) {
-            label = "[" + label + "]";
+        boolean container = FemtoCli.isVarargsParam(param);
+        int minimum;
+        int maximum;
+        if (param.arityRange[0] == -2) {
+            minimum = container ? 0 : 1;
+            maximum = container ? Integer.MAX_VALUE : 1;
+        } else {
+            minimum = param.arityRange[0];
+            maximum = param.arityRange[1] < 0 ? Integer.MAX_VALUE : param.arityRange[1];
         }
+        if (container && maximum > 1) label += "...";
+        if (minimum == 0) label = "[" + label + "]";
         return label;
     }
 
@@ -150,7 +163,7 @@ final class HelpRenderer {
                                                    boolean agentMode) {
         List<HelpEntry> entries = new ArrayList<>();
         for (FemtoCli.ParamInfo param : parameters) {
-            String paramDesc = expandPlaceholders(param.param.description(), param.param.defaultValue(), param.field.getType(), null);
+            String paramDesc = expandPlaceholders(param.param.description(), param.param.defaultValue(), param.field, null);
             entries.add(new HelpEntry(getLabel(param), paramDesc, false));
         }
 
@@ -163,8 +176,8 @@ final class HelpRenderer {
         for (FemtoCli.OptionMeta opt : options) {
             if (opt.opt.hidden()) continue;
 
-            String names = formatOptionNames(opt, agentMode);
-            String description = expandPlaceholders(opt.opt.description(), opt.opt.defaultValue(), opt.field.getType(), opt.opt);
+            String names = formatOptionNames(opt, agentMode, agentMode ? collidingAgentNames(options) : Set.of());
+            String description = expandPlaceholders(opt.opt.description(), opt.opt.defaultValue(), opt.field, opt.opt);
             description = maybeAppendDefaultValue(description, opt.opt, commandConfig, annotation);
             if (opt.opt.required()) description += " (required)";
 
@@ -188,17 +201,34 @@ final class HelpRenderer {
         }
     }
 
-    private static String formatOptionNames(FemtoCli.OptionMeta opt, boolean agentMode) {
+    /** Dash-stripped agent names shared by two different options (e.g. {@code -x} and {@code --x}). */
+    private static Set<String> collidingAgentNames(List<FemtoCli.OptionMeta> options) {
+        Map<String, FemtoCli.OptionMeta> owners = new HashMap<>();
+        Set<String> collisions = new HashSet<>();
+        for (FemtoCli.OptionMeta opt : options) {
+            if (opt.opt.hidden()) continue;
+            for (String name : opt.opt.names()) {
+                FemtoCli.OptionMeta previous = owners.putIfAbsent(stripLeadingDashes(name), opt);
+                if (previous != null && previous != opt) collisions.add(stripLeadingDashes(name));
+            }
+        }
+        return collisions;
+    }
+
+    private static String formatOptionNames(FemtoCli.OptionMeta opt, boolean agentMode, Set<String> collisions) {
         String[] names = opt.opt.names();
         if (names.length > 1) {
             names = Arrays.copyOf(names, names.length);
             Arrays.sort(names, (a, b) -> a.length() - b.length());
         }
         if (agentMode) {
-            for (int i = 0; i < names.length; i++) names[i] = stripLeadingDashes(names[i]);
+            for (int i = 0; i < names.length; i++) {
+                String stripped = stripLeadingDashes(names[i]);
+                if (!collisions.contains(stripped)) names[i] = stripped;
+            }
         }
         String joined = String.join(", ", names);
-        return FemtoCli.isBooleanType(opt.field.getType()) ? joined : joined + "=" + getOptionParamLabel(opt);
+        return FemtoCli.optionTakesValue(opt) ? joined + "=" + getOptionParamLabel(opt) : joined;
     }
 
     private static void printAlignedEntry(PrintStream out, String label, String description, int labelWidth, boolean hasShortOption) {
@@ -228,7 +258,7 @@ final class HelpRenderer {
         String indent = " ".repeat(Math.max(0, subsequentIndent));
         StringBuilder sb = new StringBuilder(firstLines.get(0));
         for (String line : restLines) {
-            sb.append("\n").append(indent).append(line);
+            sb.append(System.lineSeparator()).append(indent).append(line);
         }
         return sb.toString();
     }
@@ -237,7 +267,7 @@ final class HelpRenderer {
         if (text == null || text.isEmpty()) return List.of();
 
         List<String> result = new ArrayList<>();
-        for (String line : text.split("\n", -1)) {
+        for (String line : text.split("\\r\\n|\\n", -1)) {
             if (line.isEmpty()) {
                 result.add("");
                 continue;
@@ -266,10 +296,10 @@ final class HelpRenderer {
         return result;
     }
 
-    private static void renderSubcommands(Class<?> cmdClass, boolean hasSubcommands, PrintStream out) {
+    private static void renderSubcommands(Class<?> cmdClass, Command annotation,
+                                          boolean hasSubcommands, PrintStream out) {
         if (!hasSubcommands) return;
 
-        Command annotation = cmdClass.getAnnotation(Command.class);
         int maxNameLength = 0;
 
         // First pass: compute max name length
@@ -291,7 +321,7 @@ final class HelpRenderer {
         if (maxNameLength == 0) return;
 
         out.println("Commands:");
-        String fmt = "  %-" + (maxNameLength + 2) + "s%s%n";
+        int descCol = 2 + maxNameLength + 2;
 
         // Second pass: print
         if (annotation != null) {
@@ -299,21 +329,36 @@ final class HelpRenderer {
                 if (FemtoCli.isCommandRemoved(subcommand)) continue;
                 Command sub = subcommand.getAnnotation(Command.class);
                 if (sub != null && !sub.hidden() && !sub.name().isEmpty()) {
-                    out.printf(fmt, sub.name(), sub.description().length > 0 ? sub.description()[0] : "");
+                    printCommandEntry(out, sub.name(), sub.description().length > 0 ? sub.description()[0] : "", descCol);
                 }
             }
         }
         for (Method method : FemtoCli.collectSubcommandMethods(cmdClass)) {
             Command cmdAnnotation = method.getAnnotation(Command.class);
             if (cmdAnnotation != null && !cmdAnnotation.hidden() && !cmdAnnotation.name().isEmpty()) {
-                out.printf(fmt, cmdAnnotation.name(), cmdAnnotation.description().length > 0 ? cmdAnnotation.description()[0] : "");
+                printCommandEntry(out, cmdAnnotation.name(), cmdAnnotation.description().length > 0 ? cmdAnnotation.description()[0] : "", descCol);
             }
         }
     }
 
-    private static String expandPlaceholders(String description, String defaultValue, Class<?> type, Option opt) {
+    private static void printCommandEntry(PrintStream out, String name, String description, int descCol) {
+        List<String> lines = wrapLines(description, MAX_LINE_WIDTH - descCol);
+        String fmt = "%-" + descCol + "s%s%n";
+        out.printf(fmt, "  " + name, lines.isEmpty() ? "" : lines.get(0));
+        for (int i = 1; i < lines.size(); i++) out.printf(fmt, "", lines.get(i));
+    }
+
+    private static String expandPlaceholders(String description, String defaultValue, Field field, Option opt) {
         String result = description
                 .replace("${DEFAULT-VALUE}", defaultValue.equals(NO_DEFAULT_VALUE) ? "none" : defaultValue);
+        Class<?> type = field.getType();
+        if (type.isArray()) {
+            type = type.getComponentType();
+        } else if (List.class.isAssignableFrom(type) && field.getGenericType() instanceof ParameterizedType generic
+                && generic.getActualTypeArguments().length == 1
+                && generic.getActualTypeArguments()[0] instanceof Class<?> elementType) {
+            type = elementType;
+        }
 
         // Handle ${COMPLETION-CANDIDATES}
         if (result.contains("${COMPLETION-CANDIDATES")) {
