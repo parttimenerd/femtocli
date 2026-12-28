@@ -87,9 +87,12 @@ class VersionBumper:
             print(f"⚠ README.md not found at {self.readme}, skipping README update")
             return
         content = self.readme.read_text()
-        content = content.replace(
-            f'<version>{old_version}</version>',
-            f'<version>{new_version}</version>'
+        # every femtocli / femtocli-minimal dependency snippet, whatever version it currently shows
+        # (a stale or hand-edited README must not stay behind)
+        content = re.sub(
+            r'(<artifactId>femtocli(?:-minimal)?</artifactId>\s*<version>)[^<]+(</version>)',
+            lambda m: m.group(1) + new_version + m.group(2),
+            content
         )
         self.readme.write_text(content)
         print(f"✓ Updated README.md: {old_version} -> {new_version}")
