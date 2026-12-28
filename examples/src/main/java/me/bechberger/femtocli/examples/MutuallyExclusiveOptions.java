@@ -79,6 +79,6 @@ public class MutuallyExclusiveOptions implements Runnable {
     }
 
     public static void main(String[] args) {
-        FemtoCli.run(new MutuallyExclusiveOptions(), args);
+        System.exit(FemtoCli.run(new MutuallyExclusiveOptions(), args));
     }
 }

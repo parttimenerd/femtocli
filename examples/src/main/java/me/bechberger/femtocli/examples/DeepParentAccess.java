@@ -22,7 +22,7 @@ public class DeepParentAccess implements Runnable {
     public static class Database implements Runnable {
         Spec spec;
 
-        @Option(names = {"-h", "--host"}, description = "Database host", defaultValue = "localhost")
+        @Option(names = {"-H", "--host"}, description = "Database host", defaultValue = "localhost")
         String host;
 
         @Option(names = {"-p", "--port"}, description = "Database port", defaultValue = "5432")

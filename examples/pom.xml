@@ -6,7 +6,7 @@
 
     <groupId>me.bechberger.util</groupId>
     <artifactId>femtocli-examples</artifactId>
-    <version>0.4.4</version>
+    <version>0.5.0</version>
 
     <name>femtocli examples</name>
 
@@ -71,7 +71,7 @@
                     <appendAssemblyId>false</appendAssemblyId>
                     <archive>
                         <manifestEntries>
-                            <Main-Class>me.bechberger.jstall.Main</Main-Class>
+                            <Main-Class>me.bechberger.femtocli.examples.ExamplesMain</Main-Class>
                         </manifestEntries>
                         <addMavenDescriptor>false</addMavenDescriptor>
                     </archive>

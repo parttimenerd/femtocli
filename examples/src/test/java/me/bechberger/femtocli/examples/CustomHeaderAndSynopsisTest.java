@@ -16,12 +16,13 @@ public class CustomHeaderAndSynopsisTest {
                 Copyright 2026
                 Usage: mytool [OPTIONS] <file>
                 Process files
+                      <file>       File to process
                       --flag
                   -h, --help       Show this help message and exit.
                   -V, --version    Print version information and exit.
                 
                 Examples:
-                  mytool --flag
+                  mytool --flag input.txt
                 """, res.out());
     }
 }

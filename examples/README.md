@@ -4,7 +4,13 @@ This Maven module contains small, self-contained examples for the `femtocli` lib
 
 ## Running an example
 
-Compile everything:
+Install the current femtocli sources first (the examples depend on this checkout's version), from the repository root:
+
+```bash
+mvn -q install -DskipTests
+```
+
+Then compile everything in `examples/`:
 
 ```bash
 mvn -q package

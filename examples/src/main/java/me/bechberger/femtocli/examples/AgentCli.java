@@ -14,7 +14,7 @@ import java.util.concurrent.Callable;
  * Example invocations:
  * <ul>
  *   <li>{@code start,interval=1ms}</li>
- *   <li>{@code stop,output=file.jfr,verbose}</li>
+ *   <li>{@code stop,jfr,output=file.jfr,verbose}</li>
  *   <li>{@code help}</li>
  *   <li>{@code version}</li>
  * </ul>
@@ -31,7 +31,7 @@ public class AgentCli implements Runnable {
     @Override
     public void run() {
         // default action
-        System.out.println("Try: start,interval=1ms or stop,output=file.jfr,verbose");
+        System.out.println("Try: start,interval=1ms or stop,jfr,output=file.jfr,verbose");
     }
 
     @Command(name = "start", description = "Start recording", mixinStandardHelpOptions = true)
