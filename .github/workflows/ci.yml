@@ -2,13 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [ main ]
-  pull_request:
-    branches: [ main ]
   workflow_dispatch:
-  schedule:
-    # Run every 25 days to ensure fresh artifacts
-    - cron: '0 0 */25 * *'
 
 jobs:
   test:
