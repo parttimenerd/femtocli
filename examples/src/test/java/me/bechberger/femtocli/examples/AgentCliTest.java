@@ -13,6 +13,7 @@ class AgentCliTest {
         assertEquals(0, res.exitCode());
         assertEquals("""
                 Usage: agent-cli,[hV],[COMMAND]
+                Demo CLI for agent args mode
                 Options:
                   h, help         Show this help message and exit.
                   V, version      Print version information and exit.
