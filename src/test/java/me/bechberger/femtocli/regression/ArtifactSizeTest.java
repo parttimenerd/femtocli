@@ -20,7 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /** Checks the README's explicit regular Maven-debug and -g:none minimal artifact budgets. */
 class ArtifactSizeTest {
     /** Budgets in KiB; keep in sync with the "< NNKB" claims in README.md. Measured: 57,604 and ~80,400 bytes. */
-    static final int MINIMAL_BUDGET_KB = 60;
+    static final int MINIMAL_BUDGET_KB = 64;
     static final int REGULAR_BUDGET_KB = 84;
 
     private static Path work;

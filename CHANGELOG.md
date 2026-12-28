@@ -24,7 +24,7 @@ Behaviour changes you may notice when upgrading, each with a migration hint:
 - **`Spec` fields are refreshed on every run** (command and `@Mixin` instances); `static` `Spec` fields are no longer injected. *Migration*: use an instance field
 - **Subcommand routing**: `@Command` methods go through the normal command loop, so required options of every parent are validated once the child path is known, and `Spec`, usage path and help use the method command
 - **Help output**: descriptions of subcommands (`Commands:`) and of the command itself are word-wrapped at 80 columns like option descriptions (a single word longer than the line is not broken); agent-mode help keeps the leading dashes of names that would otherwise collide (`-x` and `--x`) and shows command descriptions; plain enum completion candidates use the parseable `name()` instead of `toString()`
-- **Packaging**: documented jar sizes are now minimal (`-g:none`) `< 60KB` (was `< 50KB`) and regular `< 84KB` (was `< 65KB`); the module descriptor no longer requires `java.desktop`, so the library resolves in a base-only runtime image
+- **Packaging**: documented jar sizes are now minimal (`-g:none`) `< 64KB` (was `< 50KB`) and regular `< 84KB` (was `< 65KB`); the module descriptor no longer requires `java.desktop`, so the library resolves in a base-only runtime image
 - `examples/`: the `DeepParentAccess` example uses `-H` for the host; `MutuallyExclusiveOptions` exits with the returned exit code; `CustomHeaderAndSynopsis` declares the `<file>` parameter its synopsis advertises; `AgentCli` suggests a valid `stop` invocation; the examples jar has a working main class
 
 ### Deprecated

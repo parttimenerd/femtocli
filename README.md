@@ -4,7 +4,7 @@
 
 Powerful yet minimal command line interface framework for Java applications and Java agents.
 
-A minimal (< 60KB) Java command line interface (CLI) framework for building small command line applications,
+A minimal (< 64KB) Java command line interface (CLI) framework for building small command line applications,
 using annotations to define (sub)commands, options, and positional parameters. 
 It is designed for tools where minimizing dependencies and binary size is important.
 
@@ -111,7 +111,7 @@ Add the library as a dependency in your project (< 84KB):
 </dependency>
 ```
 
-And for the minimal version without debug metadata (< 60KB):
+And for the minimal version without debug metadata (< 64KB):
 
 ```xml
 <dependency>
