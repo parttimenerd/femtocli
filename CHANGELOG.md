@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+### Changed
+### Deprecated
+### Removed
+### Fixed
+### Security
+
+## [0.5.0] - 2026-12-28
+
+### Added
 - `CaptureMode` (`THREAD`, the default, and `GLOBAL`) and `FemtoCli.Builder.captureMode(CaptureMode)` for `runCaptured`: `GLOBAL` also captures `System.out`/`System.err` writes of threads the command starts itself. Overlapping `GLOBAL` runs are serialized by a fair lock (waiting at most `-Dfemtocli.globalCaptureTimeoutMillis`, default 10 s, then an `IllegalStateException` naming the holder); a `THREAD` capture inside a `GLOBAL` one wins for its own thread
 - `FemtoCli.Builder.runAgentCaptured(Object, String)`
 - `-Dfemtocli.stacktrace=true` appends the stack trace of an execution failure to stderr

@@ -107,7 +107,7 @@ Add the library as a dependency in your project (< 84KB):
 <dependency>
   <groupId>me.bechberger.util</groupId>
   <artifactId>femtocli</artifactId>
-  <version>0.4.4</version>
+  <version>0.5.0</version>
 </dependency>
 ```
 
@@ -117,7 +117,7 @@ And for the minimal version without debug metadata (< 64KB):
 <dependency>
   <groupId>me.bechberger.util</groupId>
   <artifactId>femtocli-minimal</artifactId>
-  <version>0.4.4</version>
+  <version>0.5.0</version>
 </dependency>
 ```
 
