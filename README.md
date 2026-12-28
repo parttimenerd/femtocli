@@ -4,7 +4,7 @@
 
 Powerful yet minimal command line interface framework for Java applications and Java agents.
 
-A minimal (< 50KB) Java command line interface (CLI) framework for building small command line applications,
+A minimal (< 60KB) Java command line interface (CLI) framework for building small command line applications,
 using annotations to define (sub)commands, options, and positional parameters. 
 It is designed for tools where minimizing dependencies and binary size is important.
 
@@ -12,7 +12,7 @@ While it's small, it should still cover most of the common use cases.
 
 _It's currently in early development, so expect some rough edges._
 
-Requires Java 17 or higher.
+Requires Java 17 or higher. The jar is a named module (`me.bechberger.util.femtocli`) that requires only `java.base`.
 
 Features
 --------
@@ -101,25 +101,66 @@ Hello, World!
 Maven dependency
 ----------------
 
-Add the library as a dependency in your project (< 65KB):
+Add the library as a dependency in your project (< 84KB):
 
 ```xml
 <dependency>
   <groupId>me.bechberger.util</groupId>
   <artifactId>femtocli</artifactId>
-  <version>0.4.4</version>
+  <version>0.5.0</version>
 </dependency>
 ```
 
-And for the minimal version without debug metadata (< 50KB):
+And for the minimal version without debug metadata (< 60KB):
 
 ```xml
 <dependency>
   <groupId>me.bechberger.util</groupId>
   <artifactId>femtocli-minimal</artifactId>
-  <version>0.4.4</version>
+  <version>0.5.0</version>
 </dependency>
 ```
+
+Capturing output
+----------------
+
+`runCaptured` / `runAgentCaptured` return the output of a run as a `RunResult`. Text written through the `Spec` streams is always captured; what is captured of direct `System.out` / `System.err` writes depends on the `CaptureMode`:
+
+```java
+RunResult result = FemtoCli.builder().captureMode(CaptureMode.GLOBAL).runCaptured(root, args);
+```
+
+| | `THREAD` (default) | `GLOBAL` (opt-in) |
+|---|---|---|
+| Captures `System.out`/`System.err` writes of | the calling thread only | every thread while the run is active, including threads the command starts |
+| Concurrent captured runs | independent, never mix output, no lock | serialized by a fair lock held while the command runs |
+| A command waiting for a captured run on another thread | works | fails after a timeout (default 10 s, `-Dfemtocli.globalCaptureTimeoutMillis`) with an `IllegalStateException` naming the lock holder |
+| `THREAD` run inside a `GLOBAL` run | wins for its own thread; the `GLOBAL` capture gets all other writes | |
+| Nesting / exceptions | the outer capture is restored, `System.out`/`System.err` are restored after the last run | same |
+
+Use `THREAD` unless the command starts its own threads that print to `System.out`.
+
+Exit codes and errors
+---------------------
+
+| Exit code | Meaning |
+|---|---|
+| `0` | success (or the exit code returned by `call()`) |
+| `1` | execution failure: an exception thrown by a command, `@Command` method, converter, verifier or root constructor. femtocli prints one line `Error: <exception class>: <message>` on stderr |
+| `2` | usage error: unknown option, missing value, invalid value (a converter or verifier throwing `IllegalArgumentException` / `VerifierException`), missing required option |
+
+Stack traces are not printed by default; start the JVM with `-Dfemtocli.stacktrace=true` to append the stack trace of an execution failure to stderr.
+
+Parsing and help rules
+----------------------
+
+- **Built-in option names are reserved.** While `-h/--help` and `-V/--version` are enabled (the default), declaring an option with one of these names is a configuration error (`IllegalArgumentException` naming the option and class, raised when a run starts, for the root and all declared subcommands). Rename the option, or disable the built-ins (`FemtoCli.builder().commandConfig(c -> c.mixinStandardHelpOptions = false)`). In agent mode the bare aliases `h` and `V` never shadow an application option of that name.
+- **Arity is enforced per occurrence.** `arity = "2"` or `"1..2"` rejects an occurrence with too few or too many values (usage error, exit code 2); repeated occurrences do not share a maximum, so put several values into one occurrence with `split`. An occurrence of a container option with a zero minimum (`0..*`) may be valueless and yields an empty array/list.
+- **Required options are checked after the whole command line was parsed**, so a required option may follow a positional, and `--help`/`--version` work even when a parent has required options.
+- **Default subcommands and parent positionals.** If a parent declares its own `@Parameters` and a `defaultSubcommand`, the positionals the parent consumes are handed to the default subcommand (`root payload` and `root status payload` both run `status` with `payload`); a bare `root` runs the root command itself. A default subcommand must be listed in `subcommands`, and a default-subcommand loop is rejected.
+- **Declarations are validated**: duplicate option names within a class, `@Option(names = {})`, a child class and a `@Command` method with the same name, and converter/verifier methods with the wrong return type are configuration errors.
+- **Enums** match an exact name first, then case-insensitively; completion candidates show the parseable `name()`. **Durations** accept decimal and scientific notation and convert exactly (`2500.01h` is `PT2500H36S`).
+- **Help output** is word-wrapped at 80 columns for option, command and subcommand (`Commands:`) descriptions. A single word longer than the line is not broken.
 
 Examples
 --------
@@ -672,7 +713,7 @@ public class MutuallyExclusiveOptions implements Runnable {
     }
 
     public static void main(String[] args) {
-        FemtoCli.run(new MutuallyExclusiveOptions(), args);
+        System.exit(FemtoCli.run(new MutuallyExclusiveOptions(), args));
     }
 }
 ```
@@ -687,12 +728,12 @@ Encrypting test.txt
 ```
 <!-- @femtocli:end -->
 
-Error when using conflicting options:
+Error when using conflicting options (exit code 2; the error line is followed by the usage screen, omitted here):
 
 <!-- @femtocli:run-java class="MutuallyExclusiveOptions" args=["-f","test.txt","-e","-d"] -->
 ```sh
 > ./examples/run.sh MutuallyExclusiveOptions -f test.txt -e -d
-Error: Options -e and -d cannot be used together
+Error: Options --encrypt and --decrypt cannot be used together
 ```
 <!-- @femtocli:end -->
 
@@ -923,7 +964,7 @@ Level: info
 > ./examples/run.sh HelpLabelsAndDefaults --help
 Usage: help-labels [-hV] [--output=FILE] INPUT [LEVEL]
       INPUT        Input file
-      [LEVEL]      Log level (default: ${DEFAULT-VALUE})
+      [LEVEL]      Log level (default: info)
   -h, --help       Show this help message and exit.
       --output=FILE
                    Write result to FILE (default: out.txt)
@@ -1084,7 +1125,7 @@ public class DeepParentAccess implements Runnable {
     public static class Database implements Runnable {
         Spec spec;
 
-        @Option(names = {"-h", "--host"}, description = "Database host", defaultValue = "localhost")
+        @Option(names = {"-H", "--host"}, description = "Database host", defaultValue = "localhost")
         String host;
 
         @Option(names = {"-p", "--port"}, description = "Database port", defaultValue = "5432")
@@ -1159,7 +1200,7 @@ import java.util.concurrent.Callable;
  * Example invocations:
  * <ul>
  *   <li>{@code start,interval=1ms}</li>
- *   <li>{@code stop,output=file.jfr,verbose}</li>
+ *   <li>{@code stop,jfr,output=file.jfr,verbose}</li>
  *   <li>{@code help}</li>
  *   <li>{@code version}</li>
  * </ul>
@@ -1176,7 +1217,7 @@ public class AgentCli implements Runnable {
     @Override
     public void run() {
         // default action
-        System.out.println("Try: start,interval=1ms or stop,output=file.jfr,verbose");
+        System.out.println("Try: start,interval=1ms or stop,jfr,output=file.jfr,verbose");
     }
 
     @Command(name = "start", description = "Start recording", mixinStandardHelpOptions = true)
@@ -1527,6 +1568,7 @@ package me.bechberger.femtocli.examples;
 import me.bechberger.femtocli.FemtoCli;
 import me.bechberger.femtocli.annotations.Command;
 import me.bechberger.femtocli.annotations.Option;
+import me.bechberger.femtocli.annotations.Parameters;
 
 /**
  * A command with a custom header, synopsis and footer.
@@ -1539,10 +1581,13 @@ import me.bechberger.femtocli.annotations.Option;
         description = "Process files",
         footer = """
                 Examples:
-                  mytool --flag
+                  mytool --flag input.txt
                 """
 )
 public class CustomHeaderAndSynopsis implements Runnable {
+
+    @Parameters(index = "0", paramLabel = "<file>", description = "File to process")
+    String file;
 
     @Option(names = "--flag")
     boolean flag = false;
@@ -1564,12 +1609,13 @@ My Tool
 Copyright 2026
 Usage: mytool [OPTIONS] <file>
 Process files
+      <file>       File to process
       --flag
   -h, --help       Show this help message and exit.
   -V, --version    Print version information and exit.
 
 Examples:
-  mytool --flag
+  mytool --flag input.txt
 ```
 <!-- @femtocli:end -->
 
@@ -1849,7 +1895,7 @@ Or configure the suggestion string:
 
 ```java
 FemtoCli.builder()
-    .commandConfig(c -> c.similarOptionSuggestion = "Did you mean: %s?")
+    .commandConfig(c -> c.similarOptionsSuggestionTemplate = "\n  Did you mean: '${SUGGESTION}'?")
     .run(new DidYouMean(), args);
 ```
 

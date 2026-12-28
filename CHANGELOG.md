@@ -14,6 +14,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 ### Security
 
+## [0.5.0] - 2026-12-28
+
+### Added
+- `CaptureMode` (`THREAD`, the default, and `GLOBAL`) and `FemtoCli.Builder.captureMode(CaptureMode)` for `runCaptured`: `GLOBAL` also captures `System.out`/`System.err` writes of threads the command starts itself. Overlapping `GLOBAL` runs are serialized by a fair lock (waiting at most `-Dfemtocli.globalCaptureTimeoutMillis`, default 10 s, then an `IllegalStateException` naming the holder); a `THREAD` capture inside a `GLOBAL` one wins for its own thread
+- `FemtoCli.Builder.runAgentCaptured(Object, String)`
+- `-Dfemtocli.stacktrace=true` appends the stack trace of an execution failure to stderr
+- `examples/`: an `ExamplesMain` launcher (`java -jar femtocli-examples.jar <Example> [args...]`, no arguments lists the examples)
+
+### Changed
+Behaviour changes you may notice when upgrading, each with a migration hint:
+- **Exit codes and errors**: every exception thrown by a command, `@Command` method, root constructor, converter or verifier is an execution failure: one line `Error: <exception class>: <message>` on stderr (no stack trace) and exit code 1. Exit code 2 stays reserved for usage errors, which are now only `IllegalArgumentException` (including `NumberFormatException`) and `VerifierException` from a converter or verifier. Before, an `IllegalStateException` from a converter or verifier escaped from `run`, and any other exception from a verifier meant exit code 2. `Error`s still propagate. *Migration*: throw `IllegalArgumentException`/`VerifierException` for invalid input; expect exit code 1 and the class name in the message for failures
+- **Output capture** (`runCaptured`/`runAgentCaptured`): capture is per run and confined to the calling thread, no global lock is held while the command runs; concurrent captured runs are independent, nesting works, and a captured command can wait for a captured run on another thread (previously a deadlock). `System.out`/`System.err` are routed per thread only while a captured run is active and restored when the last one ends. *Migration*: output a command writes to `System.out`/`System.err` from threads it starts itself is no longer captured; write to the `Spec` streams, or use `CaptureMode.GLOBAL`
+- **Default subcommand with a parent positional**: positionals consumed by the parent are handed to the default subcommand. With `root` declaring `@Parameters(index = "0", arity = "0..1") String rootArg` and `defaultSubcommand = Status.class`: `root payload` used to run the root command (`rootArg = "payload"`), while `root status payload` ran `status`; now both run `status` with its positional set to `payload`, and `rootArg` stays `null`. A bare `root` still runs the root command. *Migration*: give the parent no positional, or use an option on the parent
+- **Built-in option names are reserved**: an option named `-h`, `--help`, `-V` or `--version` while the standard help/version options are enabled is a configuration error (`IllegalArgumentException` naming the option and the class), reported when a run starts for the root and all its declared subcommands (not only the one being run), instead of silently losing to the built-in. *Migration*: rename the option (for example `-H`) or disable the built-ins (`commandConfig(c -> c.mixinStandardHelpOptions = false)`). The bare agent aliases `h` and `V` never shadow an application option of that name
+- **Arity is enforced per occurrence**: `arity="2"` or `"1..2"` rejects an occurrence with too few or too many values (usage error, exit code 2); previously accepted silently. Repeated occurrences do not share a maximum. *Migration*: put several values into one occurrence with `split`. An occurrence of a container option with a zero minimum (`0..*`) may now be valueless and yields an empty array/list
+- **Invalid declarations are rejected** with a configuration error instead of being accepted silently: duplicate option names on two fields of one class, a default subcommand without `@Command`, `@Option(names = {})`, a verifier method that does not return `void`, a converter method returning `void` (or `null` for a primitive field), a child class and a `@Command` method with the same name, and a `defaultSubcommand` loop (formerly an endless loop)
+- **`Spec` fields are refreshed on every run** (command and `@Mixin` instances); `static` `Spec` fields are no longer injected. *Migration*: use an instance field
+- **Subcommand routing**: `@Command` methods go through the normal command loop, so required options of every parent are validated once the child path is known, and `Spec`, usage path and help use the method command
+- **Help output**: descriptions of subcommands (`Commands:`) and of the command itself are word-wrapped at 80 columns like option descriptions (a single word longer than the line is not broken); agent-mode help keeps the leading dashes of names that would otherwise collide (`-x` and `--x`) and shows command descriptions; plain enum completion candidates use the parseable `name()` instead of `toString()`
+- **Packaging**: documented jar sizes are now minimal (`-g:none`) `< 60KB` (was `< 50KB`) and regular `< 84KB` (was `< 65KB`); the module descriptor no longer requires `java.desktop`, so the library resolves in a base-only runtime image
+- `examples/`: the `DeepParentAccess` example uses `-H` for the host; `MutuallyExclusiveOptions` exits with the returned exit code; `CustomHeaderAndSynopsis` declares the `<file>` parameter its synopsis advertises; `AgentCli` suggests a valid `stop` invocation; the examples jar has a working main class
+
+### Deprecated
+
+### Removed
+
+### Fixed
+- **Parsing and validation**: bare boolean flags (`--flag`, `--flag=true`) go through the declared converter and verifier; an explicit array/list value after a valueless occurrence is no longer replaced by the default, and array/list defaults are applied exactly once; required options after a parent positional are no longer reported missing; `--help`/`--version` no longer fail because of required options of a parent, while malformed container or positional values are still rejected first; a value-taking option no longer swallows the next option or `--`; an exact enum match wins over an earlier case-insensitive one; scientific notation and fractions in durations convert exactly (`2500.01h` is `PT2500H36S`); positional range overlap checking treats a single-index container as unbounded and keeps `N..N` bounded
+- **Defaults**: optional varargs positional defaults and parent container defaults are applied; defaults of a concrete `List` field (`LinkedList`, ...) are built with the declared type
+- **Subcommand routing**: options after a parent positional no longer end subcommand selection; `--` is preserved when routing to a default subcommand; a disabled built-in help/version exposes no help/version path; unannotated default subcommands and inherited interface-default command methods are handled
+- **Type conversion**: generic fields resolve their real element/component types through superclasses (type variables, wildcards, generic arrays), preventing heap pollution and `ClassCastException`s; converter and verifier methods are found in superclasses and via qualified class names, overloads are chosen by the converted value type, bridge/synthetic methods are ignored, unqualified helpers in a mixin are looked up in the mixin first, private converter/verifier classes can be instantiated
+- **Error reporting**: converter exceptions keep their original message, constructor failures of converters/verifiers/roots and reflection failures report their cause, unknown-option hints and "did you mean" suggestions include the generated `help`/`version` names, the interrupt status is restored after an `InterruptedException` in a command
+- **Help output**: help of converter-backed boolean options shows the required value, placeholders of enum containers and exactly-one/required variadic positionals are rendered from the effective bounds (`[<x>...]` vs `<x>`), and wrapped help uses the platform line separator consistently
+- **Agent arguments**: values of separate-value options and everything after `--` are no longer normalized; `help`, `version`, `h`, `V`, `help=true`, `version=true` are recognized; aliases targeting the same field are no longer reported ambiguous; mixed-style hints recognize method commands and are built without running application constructors
+- **Lifecycle**: capture streams are always UTF-8; a parse-only run honours an application-owned `--version` option when the built-ins are disabled
+- **Documentation**: the README examples show the real output (expanded defaults, long option names) and the examples build instructions install the current sources first
+
+### Security
+
 ## [0.4.4] - 2026-07-30
 
 ### Added
