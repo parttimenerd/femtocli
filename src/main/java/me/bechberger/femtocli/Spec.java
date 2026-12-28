@@ -2,6 +2,7 @@ package me.bechberger.femtocli;
 
 import java.io.PrintStream;
 import java.io.PrintWriter;
+import java.io.Writer;
 import java.util.List;
 
 /**
@@ -63,8 +64,32 @@ public final class Spec {
         return null;
     }
 
-    public PrintWriter outWriter() { return new PrintWriter(out, true); }
-    public PrintWriter errWriter() { return new PrintWriter(err, true); }
+    /**
+     * A writer that encodes with the stream's own charset. {@code new PrintWriter(PrintStream)} only honours the
+     * stream's charset on JDK 18+; before that it falls back to the default charset and turns non-Latin text into
+     * {@code ?}, so characters are handed to the {@link PrintStream}, which encodes them itself.
+     */
+    private static PrintWriter writerFor(PrintStream stream) {
+        return new PrintWriter(new Writer() {
+            @Override
+            public void write(char[] cbuf, int off, int len) {
+                stream.print(new String(cbuf, off, len));
+            }
+
+            @Override
+            public void flush() {
+                stream.flush();
+            }
+
+            @Override
+            public void close() {
+                stream.flush();
+            }
+        }, true);
+    }
+
+    public PrintWriter outWriter() { return writerFor(out); }
+    public PrintWriter errWriter() { return writerFor(err); }
 
     /** The resolved command path for this execution. */
     public List<String> commandPath() { return commandPath; }
